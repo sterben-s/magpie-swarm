@@ -8,13 +8,17 @@
  * - 所有错误信息与日志严格脱敏，防止泄露 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `MAGPIE_API_KEY`。
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_BASE_URL, normalizeEffort, sanitizeSecret } from './magpie-client.mjs';
+import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isPidAlive, withFileTransaction, writeJsonAtomically } from './file-transaction.mjs';
+import { buildSentinelCommand } from '../scripts/wait-tasks.mjs';
+import { DEFAULT_BASE_URL, normalizeEffort, readAuthEnvEntries, sanitizeSecret } from './magpie-client.mjs';
 import { isSameCwd, truncateText } from './swarm-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -60,13 +64,9 @@ export const VALID_PERMISSION_MODES = Object.freeze([
  * @returns {string}
  */
 export function sanitizeSecrets(text, secrets = []) {
-  let result = sanitizeSecret(text);
-  for (const secret of secrets) {
-    if (typeof secret === 'string' && secret.trim()) {
-      result = sanitizeSecret(result, secret.trim());
-    }
-  }
-  return result;
+  const keys = [...new Set(secrets.filter((key) => typeof key === 'string').map((key) => key.trim()).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  return keys.reduce((result, key) => sanitizeSecret(result, key), sanitizeSecret(text));
 }
 
 /**
@@ -101,49 +101,36 @@ export async function validateWorkingDirectory(rawCwd) {
  */
 export function buildClaudeChildEnv(baseEnv = process.env) {
   const env = { ...baseEnv };
+  const authEntries = readAuthEnvEntries(baseEnv);
+  const secrets = authEntries.map(([, value]) => value.trim()).filter((value) => value && value !== DEFAULT_LOCAL_AUTH_TOKEN);
+  for (const [name] of authEntries) delete env[name];
+  for (const [name, value] of authEntries) {
+    const key = name.toUpperCase();
+    const preferred = baseEnv[key];
+    env[key] = (typeof preferred === 'string' && preferred.trim()) || env[key] || value.trim();
+  }
+  for (const name of Object.keys(env)) {
+    const key = name.toUpperCase();
+    if (name === key || (key !== 'ANTHROPIC_BASE_URL' && key !== 'MAGPIE_BASE_URL')) continue;
+    env[key] ||= env[name];
+    delete env[name];
+  }
   const magpieBaseUrl =
     typeof env.MAGPIE_BASE_URL === 'string' && env.MAGPIE_BASE_URL.trim()
       ? env.MAGPIE_BASE_URL.trim().replace(/\/+$/, '')
       : DEFAULT_BASE_URL;
 
-  if (!env.ANTHROPIC_BASE_URL || !String(env.ANTHROPIC_BASE_URL).trim()) {
-    env.ANTHROPIC_BASE_URL = magpieBaseUrl;
+  const explicitBaseUrl = env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, '');
+  env.ANTHROPIC_BASE_URL = explicitBaseUrl || magpieBaseUrl;
+  const magpieApiKey = env.MAGPIE_API_KEY?.trim();
+  if (!explicitBaseUrl || explicitBaseUrl === magpieBaseUrl) {
+    delete env.ANTHROPIC_API_KEY;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+    const isLocal = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?=[:/]|$)/i.test(magpieBaseUrl);
+    if (magpieApiKey || isLocal) env.ANTHROPIC_AUTH_TOKEN = magpieApiKey || DEFAULT_LOCAL_AUTH_TOKEN;
   }
-
-  const magpieApiKey =
-    typeof env.MAGPIE_API_KEY === 'string' && env.MAGPIE_API_KEY.trim()
-      ? env.MAGPIE_API_KEY.trim()
-      : '';
-
-  const hasAuthToken =
-    typeof env.ANTHROPIC_AUTH_TOKEN === 'string' && env.ANTHROPIC_AUTH_TOKEN.trim() !== '';
-  const hasApiKey =
-    typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim() !== '';
-
-  if (!hasAuthToken && !hasApiKey) {
-    env.ANTHROPIC_AUTH_TOKEN = magpieApiKey || DEFAULT_LOCAL_AUTH_TOKEN;
-  }
-
-  const secrets = [
-    env.MAGPIE_API_KEY,
-    env.ANTHROPIC_AUTH_TOKEN,
-    env.ANTHROPIC_API_KEY,
-  ].filter((item) => typeof item === 'string' && item.trim() && item.trim() !== DEFAULT_LOCAL_AUTH_TOKEN);
-
-  // 生成用于 `--settings` 的 JSON 字符串，强制覆盖 ~/.claude/settings.json 的 env 优先级
-  const settingsEnv = {
-    ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL,
-  };
-  if (hasAuthToken) {
-    settingsEnv.ANTHROPIC_AUTH_TOKEN = String(env.ANTHROPIC_AUTH_TOKEN).trim();
-  } else if (hasApiKey) {
-    settingsEnv.ANTHROPIC_API_KEY = String(env.ANTHROPIC_API_KEY).trim();
-  } else {
-    settingsEnv.ANTHROPIC_AUTH_TOKEN = magpieApiKey || DEFAULT_LOCAL_AUTH_TOKEN;
-  }
-  const settingsOverrideJson = JSON.stringify({ env: settingsEnv });
-
-  return { env, secrets, settingsOverrideJson };
+  delete env.MAGPIE_API_KEY;
+  return { env, secrets };
 }
 
 /**
@@ -186,7 +173,6 @@ export function resolveEffectivePermissionMode(permissionMode, allowedTools, env
  * 说明：
  * - 使用 `-p --output-format stream-json --verbose` 流式输出每步工具进度，并通过 stdin 传递 prompt 并立即关闭 stdin，避免与 `--allowedTools` 可变参数冲突或 Windows 命令行转义/长度限制。
  * - 若未显式传 permissionMode 或传 'default'，按 CLAUDE_DEFAULT_PERMISSION_MODE 或非空 allowedTools 自动兜底 dontAsk，否则不传递 `--permission-mode`。
- * - 若提供 settingsOverrideJson，通过 `--settings` 覆盖 `~/.claude/settings.json` 中的 env 配置。
  */
 export function buildClaudeCliArgs({
   sessionId,
@@ -195,14 +181,10 @@ export function buildClaudeCliArgs({
   allowedTools,
   permissionMode,
   appendSystemPrompt,
-  settingsOverrideJson,
   env,
 }) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
 
-  if (settingsOverrideJson) {
-    args.push('--settings', settingsOverrideJson);
-  }
   if (sessionId) {
     args.push('--resume', sessionId);
   }
@@ -572,7 +554,7 @@ function summarizeToolAction(tool, secrets = []) {
  * 解析单行 stream-json 事件，提取增量进度信息与结构化断点动作：
  * 优先级：TodoWrite/TaskCreate/TaskUpdate > 文本 "[步骤 X/Y] ..." 标记 > 阶段说明文本 / thinking 粗体标题 > 通用兜底文案。
  */
-export function extractStreamProgressEvent(rawLine, secrets = []) {
+export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
   const line = String(rawLine || '').trim();
   if (!line || !line.startsWith('{')) {
     return null;
@@ -586,6 +568,7 @@ export function extractStreamProgressEvent(rawLine, secrets = []) {
   if (!obj || typeof obj !== 'object') {
     return null;
   }
+  onRow?.(obj);
 
   const sessionId =
     typeof obj.session_id === 'string' && obj.session_id.trim()
@@ -905,7 +888,7 @@ export function createTodoProgressTracker() {
       stepIndex,
       stepTotal,
       activity: (current?.activeForm || current?.content || '').trim(),
-      todos: activeItems.slice(0, 8).map((it) => ({
+      todos: activeItems.slice(0, 20).map((it) => ({
         text: it.content || it.activeForm,
         status: it.status,
       })),
@@ -918,8 +901,8 @@ export function createTodoProgressTracker() {
 /**
  * 截取会话摘要文本，避免 .sessions.json 体积膨胀。
  */
-function buildSessionSummary(prompt, resultText) {
-  return truncateText(resultText || prompt || '', 160);
+function buildSessionSummary(prompt, resultText, secrets) {
+  return truncateText(sanitizeSecrets(resultText || prompt || '', secrets), 160);
 }
 
 /**
@@ -956,13 +939,7 @@ export async function readManagedSessions(sessionsFile = DEFAULT_SESSIONS_FILE) 
   }
 }
 
-/** 进程内按文件路径维度的串行写队列，防止并发读写 .sessions.json 丢失更新 */
-const sessionWriteChains = new Map();
-
-/**
- * 原子更新托管会话记录（按 session_id 去重并置顶，限制最大条数）。
- * 通过路径级串行队列 + 随机后缀临时文件 + rename 实现并发安全的原子写入。
- */
+/** 在跨进程事务中更新托管会话记录（按 session_id 去重并置顶）。 */
 export function upsertManagedSession(
   record,
   sessionsFile = DEFAULT_SESSIONS_FILE,
@@ -972,31 +949,11 @@ export function upsertManagedSession(
     return Promise.resolve();
   }
 
-  const key = path.resolve(sessionsFile);
-  const prev = sessionWriteChains.get(key) || Promise.resolve();
-  const nextTask = prev.then(async () => {
-    let existing = [];
-    try {
-      existing = await readManagedSessions(sessionsFile);
-    } catch {
-      // 索引异常时覆盖重建为有效结构，避免阻断正常执行
-      existing = [];
-    }
-
+  return withFileTransaction(sessionsFile, async (file) => {
+    const existing = await readManagedSessions(file);
     const filtered = existing.filter((item) => item.session_id !== record.session_id);
-    const nextList = [record, ...filtered].slice(0, maxSessions);
-    const payload = JSON.stringify({ version: 1, sessions: nextList }, null, 2);
-
-    const dir = path.dirname(sessionsFile);
-    await fs.mkdir(dir, { recursive: true });
-    const tempFile = `${sessionsFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
-    await fs.writeFile(tempFile, `${payload}\n`, 'utf8');
-    await fs.rename(tempFile, sessionsFile);
+    await writeJsonAtomically(file, { version: 1, sessions: [record, ...filtered].slice(0, maxSessions) });
   });
-
-  const settled = nextTask.catch(() => {});
-  sessionWriteChains.set(key, settled);
-  return nextTask;
 }
 
 /**
@@ -1043,39 +1000,26 @@ export function upsertManagedTask(record, tasksFile, maxTasks = MAX_STORED_TASKS
   if (!record || !record.task_id || !tasksFile) {
     return Promise.resolve();
   }
-  const key = path.resolve(tasksFile);
-  const prev = sessionWriteChains.get(key) || Promise.resolve();
-  const nextTask = prev.then(async () => {
-    let existing = [];
-    try {
-      existing = await readManagedTasks(tasksFile);
-    } catch {
-      existing = [];
-    }
+  return withFileTransaction(tasksFile, async (file) => {
+    const existing = await readManagedTasks(file);
     const filtered = existing.filter((item) => item.task_id !== record.task_id);
-    const nextList = [record, ...filtered].slice(0, maxTasks);
-    const payload = JSON.stringify({ version: 1, tasks: nextList }, null, 2);
-    const dir = path.dirname(tasksFile);
-    await fs.mkdir(dir, { recursive: true });
-    const tempFile = `${tasksFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
-    await fs.writeFile(tempFile, `${payload}\n`, 'utf8');
-    await fs.rename(tempFile, tasksFile);
+    let historyCount = 0;
+    const tasks = [record, ...filtered].filter((item) =>
+      item.status === 'running' || item.status === 'unconfirmed' || historyCount++ < maxTasks);
+    await writeJsonAtomically(file, { version: 1, tasks });
   });
-  const settled = nextTask.catch(() => {});
-  sessionWriteChains.set(key, settled);
-  return nextTask;
 }
 
 /**
  * 将流式采集的断点信息格式化为可读的中文结构化摘要。
  */
-export function formatStructuredCheckpoint(checkpoint) {
+export function formatStructuredCheckpoint(checkpoint, { canResume = true } = {}) {
   if (!checkpoint || typeof checkpoint !== 'object') {
     return '';
   }
   const lines = [];
   if (checkpoint.sessionId) {
-    lines.push(`- session_id: ${checkpoint.sessionId}（可直接用 claude_resume 续跑补完）`);
+    lines.push(`- session_id: ${checkpoint.sessionId}${canResume ? '（可用 claude_resume 续跑）' : ''}`);
   }
   if (checkpoint.activity) {
     lines.push(`- 最新阶段: ${checkpoint.activity}`);
@@ -1098,48 +1042,47 @@ export function formatStructuredCheckpoint(checkpoint) {
 /**
  * 终止子进程及其派生进程树（Windows 优先使用 taskkill /T /F 防止残留僵尸 claude.exe）。
  */
-function killProcessTree(child) {
-  if (!child || child.killed) {
-    return;
-  }
-  if (process.platform === 'win32' && child.pid) {
-    try {
-      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        stdio: 'ignore',
+async function killProcessTree(child) {
+  if (!child.pid) return false;
+  if (process.platform === 'win32') {
+    const confirmed = await new Promise((resolve) => {
+      execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
         windowsHide: true,
-      });
-      killer.on('error', () => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // 忽略强杀异常
-        }
-      });
-      return;
-    } catch {
-      // taskkill 启动失败时回退到 Node 原生 kill
-    }
+        timeout: 2500,
+      }, (err) => resolve(!err));
+    });
+    // Keep the leader available for another tree termination attempt.
+    return confirmed;
   }
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    // 忽略杀进程异常
-  }
-  setTimeout(() => {
+
+  const group = -child.pid;
+  const signalGroup = (signal) => {
     try {
-      child.kill('SIGKILL');
-    } catch {
-      // 忽略强杀异常
+      process.kill(group, signal);
+      return 'present';
+    } catch (err) {
+      return err.code === 'ESRCH' ? 'gone' : 'unknown';
     }
-  }, 2000).unref();
+  };
+  let status = signalGroup('SIGTERM');
+  for (const [waitMs, nextSignal] of [[1500, 'SIGKILL'], [900, 0]]) {
+    const deadline = Date.now() + waitMs;
+    while (status === 'present' && Date.now() < deadline) {
+      await delay(40);
+      status = signalGroup(0);
+    }
+    if (status !== 'present') return status === 'gone';
+    status = signalGroup(nextSignal);
+  }
+  return status === 'gone';
 }
 
 /**
  * 提取超时发生前的关键诊断：优先输出流式采集的结构化断点摘要；
  * 若无流式事件（例如子进程未输出 stream-json），回退为脱敏后的末尾输出片段。
  */
-export function buildTimeoutDiagnostic(stderr, stdout, secrets = [], checkpoint = null) {
-  const structured = formatStructuredCheckpoint(checkpoint);
+export function buildTimeoutDiagnostic(stderr, stdout, secrets = [], checkpoint = null, options) {
+  const structured = formatStructuredCheckpoint(checkpoint, options);
   if (structured) {
     const safeErr = sanitizeSecrets(stderr || '', secrets).replace(/\s+/g, ' ').trim();
     if (safeErr) {
@@ -1184,6 +1127,7 @@ function executeClaudeProcess({
         cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
         windowsHide: true,
       });
     } catch (err) {
@@ -1201,11 +1145,14 @@ function executeClaudeProcess({
       child.stdin.end(prompt, 'utf8');
     }
 
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks = [];
-    const stderrChunks = [];
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    let stdoutTail = '';
+    let stderrTail = '';
     let streamLineBuf = '';
+    let discardLongLine = false;
+    let sawStreamEvent = false;
+    let parsedResult;
     const todoTracker = createTodoProgressTracker();
     let discoveredSessionId;
     let latestActivity = '';
@@ -1219,7 +1166,8 @@ function executeClaudeProcess({
     let cancelled = false;
     let cancelReason = '';
     let settled = false;
-    let forceResolveTimer = null;
+    let termination = null;
+    let childExited = false;
 
     const getCheckpointSnapshot = () => {
       const snap = {};
@@ -1232,7 +1180,12 @@ function executeClaudeProcess({
     };
 
     const emitProgressLine = (line) => {
-      const evt = extractStreamProgressEvent(line, secrets);
+      const evt = extractStreamProgressEvent(line, secrets, (row) => {
+        if (row.type === 'result' || typeof row.result === 'string') {
+          parsedResult = parseClaudeJsonOutput(line);
+        }
+        if (typeof row.type === 'string') sawStreamEvent = true;
+      });
       if (!evt) return;
 
       const sessionChanged = Boolean(evt.sessionId && evt.sessionId !== discoveredSessionId);
@@ -1339,83 +1292,90 @@ function executeClaudeProcess({
       }
     };
 
-    const finishWithOutput = (code, signal) => {
+    const consumeStdout = (text) => {
+      stdoutTail = (stdoutTail + text).slice(-MAX_OUTPUT_BYTES);
+      let offset = 0;
+      while (offset < text.length) {
+        const newline = text.indexOf('\n', offset);
+        const end = newline === -1 ? text.length : newline;
+        if (!discardLongLine && streamLineBuf.length + end - offset <= MAX_OUTPUT_BYTES) {
+          streamLineBuf += text.slice(offset, end);
+        } else {
+          discardLongLine = true;
+          sawStreamEvent = true;
+          streamLineBuf = '';
+        }
+        if (newline === -1) break;
+        if (!discardLongLine) emitProgressLine(streamLineBuf);
+        streamLineBuf = '';
+        discardLongLine = false;
+        offset = newline + 1;
+      }
+    };
+
+    const finishWithOutput = (code, signal, terminationConfirmed) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (forceResolveTimer) clearTimeout(forceResolveTimer);
-      if (streamLineBuf.trim()) {
-        emitProgressLine(streamLineBuf);
-        streamLineBuf = '';
-      }
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      consumeStdout(stdoutDecoder.end());
+      if (streamLineBuf.trim()) emitProgressLine(streamLineBuf);
       resolve({
         code,
         signal,
-        stdout,
-        stderr,
+        stdout: stdoutTail,
+        stderr: stderrTail + stderrDecoder.end(),
+        parsedResult,
+        sawStreamEvent,
         timedOut,
         cancelled,
         cancelReason,
+        terminationConfirmed,
         checkpoint: getCheckpointSnapshot(),
       });
     };
 
-    const requestCancel = (reason = '用户主动暂停任务') => {
-      if (settled || cancelled) return;
-      cancelled = true;
-      cancelReason = typeof reason === 'string' && reason.trim() ? reason.trim() : '用户主动暂停任务';
-      killProcessTree(child);
-      // 兜底：若子进程关闭事件延迟，2.5s 后强制收尾返回当前已采集断点
-      if (!forceResolveTimer) {
-        forceResolveTimer = setTimeout(() => {
-          finishWithOutput(null, 'SIGTERM');
-        }, 2500);
-        forceResolveTimer.unref();
-      }
+    const stopOwnedTree = () => {
+      // Windows taskkill needs the original leader. On POSIX, a process group
+      // can outlive its leader, but never signal a reused leader PID.
+      if (childExited && (process.platform === 'win32' || isPidAlive(child.pid))) return false;
+      return killProcessTree(child).catch(() => false);
     };
-    if (typeof registerCancel === 'function') {
-      registerCancel(requestCancel);
-    }
-
+    const terminate = () => {
+      clearTimeout(timer);
+      termination = Promise.resolve(stopOwnedTree());
+      // Bound the response even if a descendant keeps the pipes open.
+      void termination.then(async (confirmed) => {
+        await delay(200);
+        if (settled) return;
+        finishWithOutput(child.exitCode, child.signalCode, confirmed);
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+      });
+    };
     const timer = setTimeout(() => {
+      if (settled || termination) return;
       timedOut = true;
-      killProcessTree(child);
-      // 兜底：若子孙进程持有句柄导致 close 事件迟迟未触发，2.5s 后强制收尾返回超时诊断
-      forceResolveTimer = setTimeout(() => {
-        finishWithOutput(null, 'SIGKILL');
-      }, 2500);
-      forceResolveTimer.unref();
+      terminate();
     }, timeoutMs);
 
-    child.stdout.on('data', (chunk) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes <= MAX_OUTPUT_BYTES) {
-        stdoutChunks.push(chunk);
-      }
-      streamLineBuf += chunk.toString('utf8');
-      let nl = streamLineBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = streamLineBuf.slice(0, nl);
-        streamLineBuf = streamLineBuf.slice(nl + 1);
-        emitProgressLine(line);
-        nl = streamLineBuf.indexOf('\n');
-      }
-    });
+    registerCancel?.((reason = '用户主动暂停任务') => {
+      if (settled || childExited || termination) return;
+      cancelled = true;
+      cancelReason = sanitizeSecrets(reason, secrets);
+      terminate();
+    }, child.pid, stopOwnedTree);
 
+    child.stdout.on('data', (chunk) => consumeStdout(stdoutDecoder.write(chunk)));
     child.stderr.on('data', (chunk) => {
-      stderrBytes += chunk.length;
-      if (stderrBytes <= MAX_OUTPUT_BYTES) {
-        stderrChunks.push(chunk);
-      }
+      stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-64 * 1024);
     });
+    child.once('exit', () => { childExited = true; });
 
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (forceResolveTimer) clearTimeout(forceResolveTimer);
       if (err && err.code === 'ENOENT') {
         reject(
           new Error(
@@ -1431,8 +1391,9 @@ function executeClaudeProcess({
       );
     });
 
-    child.on('close', (code, signal) => {
-      finishWithOutput(code, signal);
+    child.on('close', async (code, signal) => {
+      const confirmed = termination ? await termination : undefined;
+      finishWithOutput(code, signal, confirmed);
     });
   });
 }
@@ -1526,12 +1487,7 @@ export function buildWaitTasksCommand(
   const ids = (Array.isArray(taskIds) ? taskIds : [taskIds])
     .map((id) => (typeof id === 'string' ? id.trim() : ''))
     .filter(Boolean);
-  const scriptPosix = String(waitScriptPath || DEFAULT_WAIT_TASKS_SCRIPT).replace(/\\/g, '/');
-  const parts = [`node "${scriptPosix}"`, ...ids];
-  if (tasksFile && path.resolve(tasksFile) !== path.resolve(DEFAULT_TASKS_FILE)) {
-    parts.push(`--store "${String(path.resolve(tasksFile)).replace(/\\/g, '/')}"`);
-  }
-  return parts.join(' ');
+  return buildSentinelCommand(ids, { waitScriptPath, tasksFile });
 }
 
 /**
@@ -1584,7 +1540,19 @@ export function formatRunningTaskOutput(
 /**
  * 格式化已结束（done / error / timeout）任务的完整查询输出。
  */
+function checkpointFromRecord(record) {
+  return {
+    sessionId: record.session_id,
+    activity: record.activity,
+    recentTools: record.recent_tools,
+    touchedFiles: record.touched_files,
+    lastAssistantText: record.last_assistant_text,
+  };
+}
+
 export function formatFinishedTaskOutput(record) {
+  const canResume = record.status !== 'unconfirmed' && !record.termination_unconfirmed;
+  const storageWarning = record.persistence_error ? `\n${record.persistence_error}` : '';
   if (record.status === 'done') {
     const body =
       record.result_text && record.result_text.trim()
@@ -1602,13 +1570,13 @@ export function formatFinishedTaskOutput(record) {
     if (record.cwd) meta.push(`工作目录: ${record.cwd}`);
     if (record.duration_ms !== undefined) meta.push(`耗时: ${record.duration_ms} ms`);
     if (record.cost_usd !== undefined) meta.push(`费用: $${record.cost_usd}`);
-    return `${body}\n\n---\n${meta.join(' | ')}`;
+    return `${body}${storageWarning}\n\n---\n${meta.join(' | ')}`;
   }
 
   if (record.status === 'paused') {
     const reasonText = record.pause_reason || '任务已按指令暂停，后台进程已安全终止（停止消耗 Token）';
     const lines = [
-      `后台任务已暂停（status: paused）：${reasonText}`,
+      `后台任务已暂停（status: paused）：${reasonText}${storageWarning}`,
     ];
     const cpText = formatStructuredCheckpoint(record.checkpoint);
     if (cpText) {
@@ -1630,9 +1598,9 @@ export function formatFinishedTaskOutput(record) {
 
   const lines = [
     `后台任务执行未完成（status: ${record.status}）：`,
-    record.error_message || '未知错误',
+    `${record.error_message || '未知错误'}${storageWarning}`,
   ];
-  const cpText = formatStructuredCheckpoint(record.checkpoint);
+  const cpText = formatStructuredCheckpoint(record.checkpoint || checkpointFromRecord(record), { canResume });
   if (cpText && !String(record.error_message || '').includes('【结构化断点摘要】')) {
     lines.push('', cpText);
   }
@@ -1656,10 +1624,65 @@ export function createClaudeWorker(options = {}) {
     (typeof envSnapshot?.MAGPIE_SESSIONS_FILE === 'string' && envSnapshot.MAGPIE_SESSIONS_FILE.trim()
       ? path.resolve(envSnapshot.MAGPIE_SESSIONS_FILE.trim())
       : DEFAULT_SESSIONS_FILE);
-  const tasksFile = options.tasksFile || resolveDefaultTasksFile(sessionsFile);
+  const tasksFile = options.tasksFile || envSnapshot.MAGPIE_TASKS_FILE?.trim() || resolveDefaultTasksFile(sessionsFile);
   const runProcess = options.runProcess || executeClaudeProcess;
   /** 进程内活跃及近期完成的托管任务表，供 wait_ms 竞态与 claude_task_status 实时查询 */
   const managedTasks = new Map();
+  let shuttingDown = false;
+
+  async function notifyComplete(entry, outcome) {
+    try {
+      await entry.onComplete?.(outcome);
+    } catch {
+      // A board callback cannot change the worker outcome already on disk.
+    }
+  }
+
+  async function persistFinalRecord(record) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await upsertManagedTask({ ...record }, tasksFile);
+        return;
+      } catch (err) {
+        if (attempt >= 2) throw err;
+        await delay(100 * 2 ** attempt);
+      }
+    }
+  }
+
+  const validPid = (pid) => Number.isInteger(pid) && pid > 0;
+  const ownerExited = (record) => validPid(record.owner_pid) && !isPidAlive(record.owner_pid);
+  const isUnconfirmed = (record) => record.status === 'unconfirmed' || record.termination_unconfirmed ||
+    (record.status === 'running' && validPid(record.child_pid) && ownerExited(record));
+
+  async function readReconciledTasks(matches) {
+    const canReconcile = (record) => isUnconfirmed(record) && ownerExited(record) &&
+      validPid(record.child_pid) && !isPidAlive(record.child_pid);
+    const matched = (await readManagedTasks(tasksFile)).filter(matches);
+    if (!matched.some(canReconcile)) return matched;
+
+    // Recheck the latest row under the lock so a concurrent update cannot be overwritten.
+    return withFileTransaction(tasksFile, async (file) => {
+      const records = await readManagedTasks(file);
+      const selected = [];
+      let changed = false;
+      for (const record of records) {
+        if (!matches(record)) continue;
+        if (canReconcile(record)) {
+          const now = new Date().toISOString();
+          record.status = 'interrupted';
+          record.updated_at = now;
+          record.finished_at = now;
+          record.error_message = '原 MCP 进程和已记录的子进程均已退出。';
+          delete record.termination_unconfirmed;
+          changed = true;
+        }
+        selected.push(record);
+      }
+      if (changed) await writeJsonAtomically(file, { version: 1, tasks: records });
+      return selected;
+    });
+  }
 
   /**
    * 同步校验参数并准备 Claude CLI 执行上下文（避免异步转后台后才暴露参数错误）。
@@ -1687,13 +1710,20 @@ export function createClaudeWorker(options = {}) {
 
     const normalizedEffort = normalizeEffort(effort);
     const validatedCwd = await validateWorkingDirectory(cwd);
+    if (resumed) {
+      const previous = await readReconciledTasks((record) => record.session_id === cleanSessionId);
+      const pending = previous.find(isUnconfirmed);
+      if (pending) {
+        throw new Error(`无法续跑：同一会话的旧任务 ${pending.task_id} 尚未确认子进程退出。请先核对原任务状态，确认退出后再续跑。`);
+      }
+    }
     const effectiveTimeout =
       timeoutMs !== undefined ? timeoutMs : DEFAULT_CLAUDE_TIMEOUT_MS;
 
     const baseEnv = getEnv();
     const claudeBin = resolveClaudeBin(baseEnv);
 
-    const { env, secrets, settingsOverrideJson } = buildClaudeChildEnv(baseEnv);
+    const { env, secrets } = buildClaudeChildEnv(baseEnv);
     const effectiveAppendPrompt =
       appendSystemPrompt && appendSystemPrompt.trim()
         ? `${appendSystemPrompt.trim()}\n\n${DEFAULT_TODO_GUIDANCE}`
@@ -1705,7 +1735,6 @@ export function createClaudeWorker(options = {}) {
       allowedTools,
       permissionMode,
       appendSystemPrompt: effectiveAppendPrompt,
-      settingsOverrideJson,
       env: baseEnv,
     });
 
@@ -1728,26 +1757,36 @@ export function createClaudeWorker(options = {}) {
   /**
    * 执行已校验的 Claude 子进程调用、解析结构化输出与断点并持久化会话记录。
    */
-  async function executePrepared(prepared, { onProgress, taskId, registerCancel } = {}) {
+  async function executePrepared(prepared, { onProgress, taskId, registerCancel, pendingCancelReason } = {}) {
     const startedAtMs = Date.now();
-    const proc = await runProcess({
-      bin: prepared.claudeBin,
-      args: prepared.args,
-      cwd: prepared.validatedCwd,
-      env: prepared.env,
-      prompt: prepared.cleanPrompt,
-      timeoutMs: prepared.effectiveTimeout,
-      secrets: prepared.secrets,
-      onProgress,
-      registerCancel,
-    });
+    const proc = pendingCancelReason !== null && pendingCancelReason !== undefined
+      ? { cancelled: true, cancelReason: pendingCancelReason, terminationConfirmed: true, skippedStart: true }
+      : await runProcess({
+          bin: prepared.claudeBin,
+          args: prepared.args,
+          cwd: prepared.validatedCwd,
+          env: prepared.env,
+          prompt: prepared.cleanPrompt,
+          timeoutMs: prepared.effectiveTimeout,
+          secrets: prepared.secrets,
+          onProgress,
+          registerCancel,
+        });
 
     const elapsedMs = Date.now() - startedAtMs;
     const checkpoint = proc.checkpoint || null;
 
+    if (proc.cancelled && proc.terminationConfirmed !== true) {
+      const error = new Error('已请求暂停，暂未确认进程树退出。');
+      error.terminationUnconfirmed = true;
+      error.checkpoint = checkpoint;
+      error.sessionId = checkpoint?.sessionId || prepared.cleanSessionId;
+      throw error;
+    }
+
     if (proc.cancelled) {
       const pausedSessionId = checkpoint?.sessionId || prepared.cleanSessionId;
-      const pauseReason = proc.cancelReason || '用户主动暂停任务';
+      const pauseReason = sanitizeSecrets(proc.cancelReason || '用户主动暂停任务', prepared.secrets);
       const pauseSummary = checkpoint?.activity
         ? `已暂停（停在：${checkpoint.activity}）`
         : `已暂停：${pauseReason}`;
@@ -1768,7 +1807,7 @@ export function createClaudeWorker(options = {}) {
       }
       const cpText = formatStructuredCheckpoint(checkpoint);
       const text = [
-        `后台任务已暂停（进程已安全终止，停止消耗 Token）：${pauseReason}`,
+        `后台任务已暂停（${proc.skippedStart ? '子进程尚未启动' : '已确认进程树退出'}）：${pauseReason}`,
         cpText ? `\n${cpText}` : '',
         pausedSessionId
           ? `\n恢复方式：准备好继续时，使用 \`claude_resume\` 传入 \`session_id: "${pausedSessionId}"\` 即可携带原上下文无缝续跑。`
@@ -1794,7 +1833,7 @@ export function createClaudeWorker(options = {}) {
 
     if (proc.timedOut) {
       const timeoutSessionId = checkpoint?.sessionId || prepared.cleanSessionId;
-      if (timeoutSessionId) {
+      if (timeoutSessionId && proc.terminationConfirmed === true) {
         await upsertManagedSession(
           {
             session_id: timeoutSessionId,
@@ -1809,16 +1848,19 @@ export function createClaudeWorker(options = {}) {
           sessionsFile
         );
       }
-      const diag = buildTimeoutDiagnostic(proc.stderr, proc.stdout, prepared.secrets, checkpoint);
+      const diag = buildTimeoutDiagnostic(proc.stderr, proc.stdout, prepared.secrets, checkpoint, {
+        canResume: proc.terminationConfirmed === true,
+      });
       const diagSuffix = diag
         ? diag.startsWith('【结构化断点摘要】')
           ? `\n\n${diag}`
           : ` 末尾输出诊断：${diag}`
         : '';
       const err = new Error(
-        `Claude CLI 执行超时（超过 ${prepared.effectiveTimeout} ms，工作目录：${prepared.validatedCwd}），已强制终止进程树，可适当调大 timeout_ms 或缩小任务范围。${diagSuffix}`
+        `Claude CLI 执行超时（超过 ${prepared.effectiveTimeout} ms，工作目录：${prepared.validatedCwd}），${proc.terminationConfirmed === true ? '已确认进程树退出' : '暂未确认进程树退出'}。${diagSuffix}`
       );
       err.isTimeout = true;
+      err.terminationUnconfirmed = proc.terminationConfirmed !== true;
       err.checkpoint = checkpoint;
       err.sessionId = timeoutSessionId;
       err.exitCode = proc.code ?? null;
@@ -1826,15 +1868,17 @@ export function createClaudeWorker(options = {}) {
       throw err;
     }
 
-    const parsed = parseClaudeJsonOutput(proc.stdout);
+    const missingResult = proc.sawStreamEvent && !proc.parsedResult;
+    const parsed = proc.parsedResult || (missingResult ? {} : parseClaudeJsonOutput(proc.stdout));
     const safeStderr = sanitizeSecrets(proc.stderr || '', prepared.secrets).trim();
     const safeResultText = sanitizeSecrets(parsed.resultText || '', prepared.secrets);
     const finalSessionId = parsed.sessionId || checkpoint?.sessionId || prepared.cleanSessionId;
 
-    if (proc.code !== 0 || parsed.isError) {
+    if (proc.code !== 0 || parsed.isError || missingResult) {
       const reason =
         safeResultText ||
-        safeStderr ||
+        (missingResult && proc.code === 0 ? '流式输出缺少最终 result 事件。' : '') ||
+        clipStoredResultText(safeStderr, 2000) ||
         `退出码 ${proc.code ?? '未知'}${proc.signal ? `（信号 ${proc.signal}）` : ''}`;
       const cpText = formatStructuredCheckpoint(checkpoint);
       const err = new Error(`Claude CLI 执行失败：${reason}${cpText ? `\n\n${cpText}` : ''}`);
@@ -1855,7 +1899,7 @@ export function createClaudeWorker(options = {}) {
           cwd: prepared.validatedCwd,
           model: prepared.modelLabel,
           updated_at: new Date().toISOString(),
-          summary: buildSessionSummary(prepared.cleanPrompt, safeResultText),
+          summary: buildSessionSummary(prepared.cleanPrompt, safeResultText, prepared.secrets),
           last_task_id: taskId,
           last_status: 'done',
           last_exit_code: proc.code ?? 0,
@@ -1887,7 +1931,7 @@ export function createClaudeWorker(options = {}) {
       costUsd: parsed.costUsd,
       exitCode: proc.code ?? 0,
       checkpoint,
-      summary: buildSessionSummary(prepared.cleanPrompt, safeResultText),
+      summary: buildSessionSummary(prepared.cleanPrompt, safeResultText, prepared.secrets),
     };
   }
 
@@ -1906,11 +1950,14 @@ export function createClaudeWorker(options = {}) {
     waitMs = DEFAULT_WAIT_MS,
     roleName,
     memberId,
+    boardTaskId,
     onProgress,
     onComplete,
     ...params
   } = {}) {
+    if (shuttingDown) throw new Error('MCP 服务正在关闭，无法启动任务。');
     const prepared = await prepareInvocation(params);
+    if (shuttingDown) throw new Error('MCP 服务正在关闭，无法启动任务。');
     const taskId = `ctask_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const startedAtIso = new Date().toISOString();
 
@@ -1918,6 +1965,7 @@ export function createClaudeWorker(options = {}) {
       task_id: taskId,
       status: 'running',
       owner_pid: process.pid,
+      board_task_id: boardTaskId,
       resumed: prepared.resumed,
       cwd: prepared.validatedCwd,
       model: prepared.modelLabel,
@@ -1940,106 +1988,124 @@ export function createClaudeWorker(options = {}) {
       outcome: null,
       promise: null,
       cancelFn: null,
+      retryStop: null,
+      retryPromise: null,
+      onComplete,
       pendingCancelReason: null,
     };
     managedTasks.set(taskId, entry);
-    await upsertManagedTask({ ...record }, tasksFile);
-
-    const handleProgress = (progress) => {
-      const nowIso = new Date().toISOString();
-      record.updated_at = nowIso;
-      if (progress?.sessionId) record.session_id = progress.sessionId;
-      if (progress?.activity) record.activity = progress.activity;
-      if (Array.isArray(progress?.recentTools)) record.recent_tools = [...progress.recentTools];
-      if (Array.isArray(progress?.touchedFiles)) record.touched_files = [...progress.touchedFiles];
-      if (progress?.lastAssistantText) record.last_assistant_text = progress.lastAssistantText;
-      if (typeof onProgress === 'function') {
-        return onProgress(progress);
+    const initialSave = upsertManagedTask({ ...record }, tasksFile);
+    let lastProgressAttempt = Date.now();
+    let progressTimer;
+    let progressWrite;
+    let dirtyProgress = false;
+    let urgentProgress = false;
+    let captureProgress = true;
+    let capturedSession = Boolean(record.session_id);
+    const flushProgress = () => {
+      clearTimeout(progressTimer);
+      progressTimer = undefined;
+      if (!captureProgress || !dirtyProgress || progressWrite) return;
+      const wait = 3000 - (Date.now() - lastProgressAttempt);
+      if (!urgentProgress && wait > 0) {
+        progressTimer = setTimeout(flushProgress, wait).unref();
+        return;
       }
-      return undefined;
+      dirtyProgress = false;
+      urgentProgress = false;
+      lastProgressAttempt = Date.now();
+      progressWrite = upsertManagedTask({ ...record }, tasksFile).catch(() => {
+        // Preserve the latest snapshot and retry even if the CLI sends no more output.
+        dirtyProgress = true;
+        lastProgressAttempt = Date.now();
+      }).finally(() => {
+        progressWrite = undefined;
+        flushProgress();
+      });
+    };
+    const handleProgress = (progress) => {
+      if (!captureProgress) return;
+      record.updated_at = new Date().toISOString();
+      const firstSession = Boolean(progress?.sessionId && !capturedSession);
+      if (progress?.sessionId) {
+        record.session_id = progress.sessionId;
+        capturedSession = true;
+      }
+      if (progress?.activity) record.activity = sanitizeSecrets(progress.activity, prepared.secrets);
+      if (Array.isArray(progress?.recentTools)) record.recent_tools = progress.recentTools.map((tool) =>
+        sanitizeSecrets(tool, prepared.secrets).replace(/^(Bash|PowerShell|Shell):.*$/i, '$1'));
+      if (Array.isArray(progress?.touchedFiles)) record.touched_files = progress.touchedFiles.map((file) => sanitizeSecrets(file, prepared.secrets));
+      if (progress?.lastAssistantText) record.last_assistant_text = sanitizeSecrets(progress.lastAssistantText, prepared.secrets);
+      dirtyProgress = true;
+      urgentProgress ||= firstSession;
+      flushProgress();
+      return onProgress?.(progress);
     };
 
     const runPromise = (async () => {
+      let result;
+      let error;
       try {
-        const result = await executePrepared(prepared, {
+        await initialSave;
+        result = await executePrepared(prepared, {
           onProgress: handleProgress,
           taskId,
-          registerCancel: (fn) => {
+          pendingCancelReason: entry.pendingCancelReason,
+          registerCancel: (fn, childPid, retryStop) => {
             entry.cancelFn = fn;
-            if (entry.pendingCancelReason !== null) {
-              fn(entry.pendingCancelReason);
+            entry.retryStop = retryStop;
+            if (Number.isInteger(childPid) && childPid > 0) {
+              record.child_pid = childPid;
+              dirtyProgress = true;
+              urgentProgress = true;
+              flushProgress();
             }
+            if (entry.pendingCancelReason !== null) fn(entry.pendingCancelReason);
           },
         });
-        const finishedAtIso = new Date().toISOString();
-        if (result?.paused) {
-          record.status = 'paused';
-          record.updated_at = finishedAtIso;
-          record.finished_at = finishedAtIso;
-          record.session_id = result.sessionId || record.session_id;
-          record.duration_ms = result.durationMs;
-          record.exit_code = result.exitCode;
-          record.pause_reason = result.pauseReason || '用户主动暂停任务';
-          record.checkpoint = result.checkpoint || undefined;
-          record.formatted_output = result.text;
-          await upsertManagedTask({ ...record }, tasksFile);
-
-          const outcome = { ok: true, paused: true, taskId, result, record: { ...record } };
-          entry.settled = true;
-          entry.outcome = outcome;
-          if (typeof onComplete === 'function') {
-            await Promise.resolve(onComplete(outcome)).catch(() => {});
-          }
-          return outcome;
-        }
-        record.status = 'done';
-        record.updated_at = finishedAtIso;
-        record.finished_at = finishedAtIso;
-        record.session_id = result.sessionId || record.session_id;
-        record.duration_ms = result.durationMs;
-        record.cost_usd = result.costUsd;
-        record.exit_code = result.exitCode;
-        record.result_text = clipStoredResultText(result.resultText);
-        record.formatted_output = result.text;
-        record.checkpoint = result.checkpoint || undefined;
-        await upsertManagedTask({ ...record }, tasksFile);
-
-        const outcome = { ok: true, taskId, result, record: { ...record } };
-        entry.settled = true;
-        entry.outcome = outcome;
-        if (typeof onComplete === 'function') {
-          await Promise.resolve(onComplete(outcome)).catch(() => {});
-        }
-        return outcome;
       } catch (err) {
-        const finishedAtIso = new Date().toISOString();
-        const isTimeout = Boolean(err?.isTimeout);
-        record.status = isTimeout ? 'timeout' : 'error';
-        record.updated_at = finishedAtIso;
-        record.finished_at = finishedAtIso;
-        record.session_id = err?.sessionId || record.session_id;
-        record.exit_code = err?.exitCode ?? null;
-        record.duration_ms = err?.durationMs ?? Math.max(0, Date.now() - Date.parse(startedAtIso));
-        record.error_message = err?.message || String(err);
-        if (err?.checkpoint) {
-          record.checkpoint = err.checkpoint;
-        }
-        if (err?.resultText) {
-          record.result_text = clipStoredResultText(err.resultText);
-        }
-        await upsertManagedTask({ ...record }, tasksFile);
-
-        const outcome = { ok: false, taskId, error: err, record: { ...record } };
-        entry.settled = true;
-        entry.outcome = outcome;
-        if (typeof onComplete === 'function') {
-          await Promise.resolve(onComplete(outcome)).catch(() => {});
-        }
-        return outcome;
+        error = err;
       }
+      captureProgress = false;
+      clearTimeout(progressTimer);
+      const finishedAt = new Date().toISOString();
+      record.status = error?.terminationUnconfirmed ? 'unconfirmed'
+        : error?.isTimeout ? 'timeout' : error ? 'error' : result.paused ? 'paused' : 'done';
+      record.updated_at = finishedAt;
+      if (record.status === 'unconfirmed') record.termination_unconfirmed = true;
+      else record.finished_at = finishedAt;
+      record.session_id = result?.sessionId || error?.sessionId || record.session_id;
+      record.exit_code = result?.exitCode ?? error?.exitCode ?? null;
+      record.duration_ms = result?.durationMs ?? error?.durationMs ?? Date.now() - Date.parse(startedAtIso);
+      record.checkpoint = result?.checkpoint || error?.checkpoint || checkpointFromRecord(record);
+      if (result?.paused) record.pause_reason = result.pauseReason;
+      if (result?.costUsd !== undefined) record.cost_usd = result.costUsd;
+      if (result?.resultText || error?.resultText) record.result_text = clipStoredResultText(result?.resultText || error.resultText);
+      if (error) record.error_message = clipStoredResultText(sanitizeSecrets(error.message || String(error), prepared.secrets), 4000);
+      entry.cancelFn = null;
+      if (record.status !== 'unconfirmed') entry.retryStop = null;
+      try {
+        await persistFinalRecord(record);
+      } catch (err) {
+        record.persistence_error = `任务状态落盘失败：${sanitizeSecrets(err.message || String(err), prepared.secrets)}`;
+        if (!error) error = new Error(record.persistence_error);
+      }
+      const outcome = { ok: !error, paused: Boolean(result?.paused), taskId, result, error, record: { ...record } };
+      entry.settled = true;
+      entry.outcome = outcome;
+      await notifyComplete(entry, outcome);
+      return outcome;
     })();
 
     entry.promise = runPromise;
+    void runPromise.then(() => {
+      const settledEntries = [...managedTasks].filter(([, item]) =>
+        item.settled && item.record.status !== 'unconfirmed' && !item.record.persistence_error);
+      for (const [id] of settledEntries.slice(0, Math.max(0, settledEntries.length - MAX_STORED_TASKS))) {
+        managedTasks.delete(id);
+      }
+    });
+    await initialSave;
 
     const effectiveWaitMs = typeof waitMs === 'number' && waitMs >= 0 ? waitMs : DEFAULT_WAIT_MS;
     if (effectiveWaitMs === 0) {
@@ -2047,7 +2113,7 @@ export function createClaudeWorker(options = {}) {
         completed: false,
         taskId,
         record: { ...record },
-        text: formatRunningTaskOutput(record, { switchedToBackground: true }),
+        text: formatRunningTaskOutput(record, { switchedToBackground: true, tasksFile }),
       };
     }
 
@@ -2085,11 +2151,77 @@ export function createClaudeWorker(options = {}) {
     };
   }
 
+  async function waitForStops(stops, waitMs) {
+    if (!stops.length) return;
+    let timer;
+    try {
+      await Promise.race([
+        Promise.allSettled(stops),
+        new Promise((resolve) => { timer = setTimeout(resolve, waitMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function shutdown() {
+    shuttingDown = true;
+    const targets = [...managedTasks.values()].filter((entry) => !entry.settled || entry.record.status === 'unconfirmed');
+    const reason = 'MCP 服务正在关闭';
+    await waitForStops(targets.map((entry) => requestTaskStop(entry, reason)), 4000);
+    const retries = targets.filter((entry) => entry.settled && entry.record.status === 'unconfirmed' && entry.retryStop);
+    await waitForStops(retries.map((entry) => requestTaskStop(entry, reason)), 3500);
+    return targets.filter((entry) => !entry.settled || entry.record.status === 'unconfirmed' || entry.record.persistence_error).length;
+  }
+
+  function requestTaskStop(entry, reason) {
+    const { record } = entry;
+    if (record.status !== 'unconfirmed') {
+      if (record.status === 'running') {
+        entry.pendingCancelReason = reason;
+        entry.cancelFn?.(reason);
+      }
+      return entry.promise;
+    }
+    if (!entry.retryStop) return entry.promise;
+    entry.retryPromise ||= (async () => {
+      await entry.promise;
+      if (!await entry.retryStop()) return;
+      entry.retryStop = () => true;
+      const updated = {
+        ...record,
+        status: 'paused',
+        pause_reason: sanitizeSecrets(reason, readAuthEnvEntries(getEnv()).map(([, value]) => value)),
+        finished_at: new Date().toISOString(),
+      };
+      updated.updated_at = updated.finished_at;
+      delete updated.termination_unconfirmed;
+      delete updated.error_message;
+      delete updated.persistence_error;
+      await persistFinalRecord(updated);
+      Object.assign(record, updated);
+      delete record.termination_unconfirmed;
+      delete record.error_message;
+      delete record.persistence_error;
+      entry.retryStop = null;
+      const result = {
+        paused: true, sessionId: record.session_id, cwd: record.cwd, model: record.model,
+        summary: '已确认进程树退出', text: formatFinishedTaskOutput(record),
+      };
+      entry.outcome = { ok: true, paused: true, taskId: record.task_id, result, record: { ...record } };
+      await notifyComplete(entry, entry.outcome);
+    })().catch((err) => {
+      record.persistence_error = `暂停记录未能更新：${sanitizeSecrets(err.message || String(err), readAuthEnvEntries(getEnv()).map(([, value]) => value))}`;
+    }).finally(() => { entry.retryPromise = null; });
+    return entry.retryPromise;
+  }
+
   /**
    * 主动暂停（安全终止进程树）指定或当前项目全部运行中的后台 Claude 任务，保留 session_id 与结构化断点以便随时续跑。
    */
   async function cancelTasks({
     taskId,
+    boardTaskIds,
     sessionId,
     cwd,
     roleName,
@@ -2108,49 +2240,38 @@ export function createClaudeWorker(options = {}) {
       throw new Error('参数错误：暂停任务需至少提供 task_id、session_id、role_name、member_id 之一，或设置 all: true。');
     }
 
-    const targets = [];
-    for (const entry of managedTasks.values()) {
-      if (entry.settled || entry.record.status !== 'running') continue;
-      if (cleanTaskId && entry.record.task_id !== cleanTaskId) continue;
-      if (cleanSessionId && entry.record.session_id !== cleanSessionId) continue;
-      if (cleanCwd && !isSameCwd(entry.record.cwd, cleanCwd)) continue;
-      if (cleanMemberId && entry.record.member_id !== cleanMemberId) continue;
-      if (cleanRole && entry.record.role_name !== cleanRole) continue;
-      targets.push(entry);
-    }
-
-    if (targets.length === 0) {
-      return {
-        cancelledCount: 0,
-        tasks: [],
-        text: '当前没有匹配条件且正在运行中的后台 Claude 任务（可能已经完成或尚未启动）。',
-      };
-    }
-
-    for (const entry of targets) {
-      entry.pendingCancelReason = cleanReason;
-      if (typeof entry.cancelFn === 'function') {
-        entry.cancelFn(cleanReason);
-      }
-    }
+    const boardIds = boardTaskIds ? new Set(boardTaskIds) : null;
+    const matches = (record) =>
+      (!boardIds || boardIds.has(record.board_task_id)) &&
+      (!cleanTaskId || record.task_id === cleanTaskId || record.board_task_id === cleanTaskId) &&
+      (!cleanSessionId || record.session_id === cleanSessionId) &&
+      (!cleanCwd || isSameCwd(record.cwd, cleanCwd)) &&
+      (cleanMemberId ? record.member_id === cleanMemberId : !cleanRole || record.role_name === cleanRole);
+    const targets = [...managedTasks.values()].filter((entry) =>
+      (!entry.settled || entry.record.status === 'unconfirmed') && matches(entry.record));
+    const targetIds = new Set(targets.map((entry) => entry.record.task_id));
+    const stops = targets.map((entry) => requestTaskStop(entry, cleanReason));
+    const otherRecords = await readReconciledTasks((record) =>
+      !targetIds.has(record.task_id) && matches(record) &&
+      (isUnconfirmed(record) || (record.status === 'running' && isPidAlive(record.owner_pid)) ||
+        (cleanTaskId && record.status !== 'running')));
 
     // 等待被叫停的进程树干净退出并落盘断点（最多等 3.5 秒）
-    let waitTimer = null;
-    await Promise.race([
-      Promise.allSettled(targets.map((e) => e.promise)),
-      new Promise((resolve) => {
-        waitTimer = setTimeout(resolve, 3500);
-      }),
-    ]);
-    if (waitTimer) {
-      clearTimeout(waitTimer);
-    }
+    await waitForStops(stops, 3500);
 
-    const pausedRecords = targets.map((e) => ({ ...e.record }));
-    const lines = [
-      `已安全暂停 ${pausedRecords.length} 个运行中的后台任务（进程树已终止，停止消耗 Token，上下文断点已保留）：`,
-    ];
-    for (const rec of pausedRecords) {
+    const cancelledCount = targets.filter((entry) =>
+      entry.settled && entry.record.status === 'paused' && !entry.record.persistence_error).length;
+    const tasks = [...targets.map(({ record, settled }) => ({
+      ...record,
+      ...(!settled ? { termination_unconfirmed: true } : {}),
+    })), ...otherRecords];
+    const unconfirmedCount = tasks.filter((record) => record.status === 'running' ||
+      isUnconfirmed(record) || record.persistence_error).length;
+    const alreadyFinishedCount = tasks.length - cancelledCount - unconfirmedCount;
+    const lines = tasks.length
+      ? [`后台暂停结果：已暂停 ${cancelledCount} 个，已结束 ${alreadyFinishedCount} 个，未确认退出 ${unconfirmedCount} 个。`]
+      : ['当前没有匹配条件且正在运行中的后台 Claude 任务。'];
+    for (const rec of tasks) {
       const parts = [
         rec.task_id,
         rec.role_name ? `成员: ${rec.role_name}` : null,
@@ -2160,18 +2281,17 @@ export function createClaudeWorker(options = {}) {
         rec.activity ? `暂停前阶段: ${rec.activity}` : null,
       ].filter(Boolean);
       lines.push(`- ${parts.join(' | ')}`);
-      const cp = formatStructuredCheckpoint(rec.checkpoint);
+      const cp = formatStructuredCheckpoint(rec.checkpoint || checkpointFromRecord(rec), {
+        canResume: rec.status === 'paused' && !rec.termination_unconfirmed && !rec.persistence_error,
+      });
+      if (rec.persistence_error) lines.push(rec.persistence_error);
       if (cp) {
         lines.push(cp);
       }
     }
-    lines.push('\n后续需要恢复时，直接用对应 `session_id` 调用 `claude_resume` 即可接着往下做。');
+    if (cancelledCount) lines.push('\n确认暂停后，可用对应 `session_id` 调用 `claude_resume` 续跑。');
 
-    return {
-      cancelledCount: pausedRecords.length,
-      tasks: pausedRecords,
-      text: lines.join('\n'),
-    };
+    return { cancelledCount, alreadyFinishedCount, unconfirmedCount, tasks, text: lines.join('\n') };
   }
 
   /**
@@ -2219,24 +2339,28 @@ export function createClaudeWorker(options = {}) {
         text:
           snapshot.status === 'running'
             ? formatRunningTaskOutput(snapshot, { switchedToBackground: false, tasksFile })
-            : formatFinishedTaskOutput(snapshot),
+            : formatFinishedTaskOutput({ ...snapshot, result_text: entry.outcome?.result?.resultText || snapshot.result_text }),
       };
     }
 
     // 回退到磁盘持久化任务表（支持跨重启查历史任务完整回复）
-    const storedTasks = await readManagedTasks(tasksFile);
-    let stored = cleanTaskId
-      ? storedTasks.find((t) => t.task_id === cleanTaskId) || null
-      : storedTasks.find((t) => t.session_id === cleanSessionId) || null;
+    let [stored] = await readReconciledTasks((record) => cleanTaskId
+      ? record.task_id === cleanTaskId : record.session_id === cleanSessionId);
 
     if (stored) {
       if (stored.status === 'running') {
-        // 服务重启后原运行中进程已不可达，标记为中断状态并提示断点
+        if (isPidAlive(stored.owner_pid)) {
+          return { found: true, record: stored, text: formatRunningTaskOutput(stored, { tasksFile }) };
+        }
+        const unconfirmed = Boolean(stored.child_pid || stored.termination_unconfirmed);
         stored = {
           ...stored,
-          status: 'error',
-          error_message:
-            '原后台任务因 MCP 服务进程重启而中断，请结合断点信息使用 claude_resume 续跑或重新派发。',
+          status: unconfirmed ? 'unconfirmed' : 'error',
+          ...(unconfirmed ? { termination_unconfirmed: true } : {}),
+          checkpoint: stored.checkpoint || checkpointFromRecord(stored),
+          error_message: unconfirmed
+            ? '原 MCP 进程已退出，暂未确认子进程树退出。请先核对进程状态。'
+            : '原后台任务的 MCP 进程已退出，请核对进程状态和最后断点。',
         };
       }
       return {
@@ -2355,6 +2479,7 @@ export function createClaudeWorker(options = {}) {
     startTask,
     getTaskStatus,
     cancelTasks,
+    shutdown,
     listSessions,
     sessionsFile,
     tasksFile,

@@ -9,10 +9,11 @@
  */
 
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readTextFilesForContext } from './file-context.mjs';
-import { VALID_EFFORT_LEVELS, createMagpieClientFromEnv, normalizeEffort } from './magpie-client.mjs';
+import { VALID_EFFORT_LEVELS, createMagpieClientFromEnv, normalizeEffort, readAuthEnvEntries } from './magpie-client.mjs';
 import {
   DEFAULT_WAIT_MS,
   MAX_CLAUDE_TIMEOUT_MS,
@@ -32,7 +33,7 @@ export const DEFAULT_SWARM_APP_HTML_PATH = path.resolve(__dirname, '../dist/swar
 
 export const SERVER_INFO = Object.freeze({
   name: 'magpie-mcp-bridge',
-  version: '1.0.0',
+  version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
 });
 
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
@@ -415,9 +416,11 @@ export const TOOL_DEFINITIONS = Object.freeze([
             },
             model: { type: 'string' },
             harness: { type: 'string' },
+            sessionId: { type: 'string', description: '该任务自己的 CLI 会话 ID。' },
+            cwd: { type: 'string', description: '该任务的工作目录。' },
             state: {
               type: 'string',
-              enum: ['pending', 'working', 'done', 'error', 'blocked'],
+              enum: ['pending', 'working', 'done', 'error', 'blocked', 'paused'],
             },
             summary: { type: 'string' },
           },
@@ -576,12 +579,7 @@ function toolTextResponse(text, isError = false, structuredContent = undefined) 
  * 收集当前需要统一脱敏的潜在密钥值集合。
  */
 function collectKnownSecrets(extraKey) {
-  return [
-    extraKey,
-    process.env.MAGPIE_API_KEY,
-    process.env.ANTHROPIC_AUTH_TOKEN,
-    process.env.ANTHROPIC_API_KEY,
-  ];
+  return [extraKey, ...readAuthEnvEntries().map(([, value]) => value)];
 }
 
 /**
@@ -756,6 +754,28 @@ export function createMcpHandler(options = {}) {
       ? path.resolve(process.env.MAGPIE_SWARM_APP_HTML.trim())
       : DEFAULT_SWARM_APP_HTML_PATH);
   const fileLimits = options.fileLimits;
+  const redact = (text) => sanitizeSecrets(text, collectKnownSecrets(client.apiKey));
+  const redactFields = (value, fields) => {
+    if (!value || typeof value !== 'object') return value;
+    const safe = { ...value };
+    for (const field of fields) {
+      if (typeof safe[field] === 'string') safe[field] = redact(safe[field]);
+    }
+    return safe;
+  };
+  const safeDispatch = (params) => ({
+    ...params,
+    title: redact(params.title),
+    promptPreview: redact(params.promptPreview),
+    roleName: params.roleName === undefined ? undefined : redact(params.roleName),
+    model: redact(params.model),
+  });
+  const safeFinish = (result) => ({
+    ...result,
+    summary: redact(result.summary),
+    detail: redact(result.detail),
+    model: result.model === undefined ? undefined : redact(result.model),
+  });
   const logError =
     options.logError ||
     ((message) => {
@@ -784,6 +804,7 @@ export function createMcpHandler(options = {}) {
         cwd,
         conversationId: boundCid,
         hasWorkingWorkers,
+        redact,
       });
     } catch {
       return snapshot;
@@ -796,7 +817,7 @@ export function createMcpHandler(options = {}) {
       if (m.id !== 'coordinator') return m;
       const next = { ...m, status: probe.status };
       if (probe.status === 'working' && probe.activity) {
-        next.activity = probe.activity;
+        next.activity = redact(probe.activity);
       } else {
         delete next.activity;
       }
@@ -820,7 +841,7 @@ export function createMcpHandler(options = {}) {
    * 统一封装工具派工的 Swarm 自动埋点（startDispatch -> 增量进度上报 -> finishDispatch），避免各工具重复编写 try/catch 样板。
    */
   async function runTrackedDispatch(dispatchParams, executor, buildSuccessFinish, failureExtra = {}) {
-    const dispatchCtx = await swarmStore.startDispatch(dispatchParams);
+    const dispatchCtx = await swarmStore.startDispatch(safeDispatch(dispatchParams));
     const reportProgress = (progress) => {
       if (typeof swarmStore.updateDispatchProgress === 'function') {
         return swarmStore.updateDispatchProgress(dispatchCtx, {
@@ -834,7 +855,7 @@ export function createMcpHandler(options = {}) {
       const res = await executor(reportProgress);
       await swarmStore.finishDispatch(dispatchCtx, {
         ok: true,
-        ...buildSuccessFinish(res),
+        ...safeFinish(buildSuccessFinish(res)),
       });
       return res;
     } catch (err) {
@@ -859,12 +880,12 @@ export function createMcpHandler(options = {}) {
     buildSuccessFinish,
     failureExtra = {},
   }) {
-    const dispatchCtx = await swarmStore.startDispatch(dispatchParams);
+    const dispatchCtx = await swarmStore.startDispatch(safeDispatch(dispatchParams));
     let dispatchFinished = false;
     const finishOnce = async (payload) => {
       if (dispatchFinished) return;
       dispatchFinished = true;
-      await swarmStore.finishDispatch(dispatchCtx, payload);
+      await swarmStore.finishDispatch(dispatchCtx, safeFinish(payload));
     };
 
     const reportProgress = (progress) => {
@@ -882,8 +903,13 @@ export function createMcpHandler(options = {}) {
         ...taskParams,
         roleName: dispatchParams.roleName,
         memberId: dispatchCtx.memberId,
+        boardTaskId: dispatchCtx.taskId,
         onProgress: reportProgress,
         onComplete: async (done) => {
+          if (done.record?.status === 'unconfirmed') {
+            await reportProgress({ activity: '暂未确认进程树退出，可再次请求暂停', sessionId: done.record.session_id });
+            return;
+          }
           if (done.ok) {
             await finishOnce({
               ok: true,
@@ -915,6 +941,7 @@ export function createMcpHandler(options = {}) {
       }
       return outcome;
     } catch (err) {
+      if (err?.terminationUnconfirmed) throw err;
       const safeErr = sanitizeSecrets(err?.message || String(err), collectKnownSecrets(client.apiKey));
       await finishOnce({
         ok: false,
@@ -990,7 +1017,7 @@ export function createMcpHandler(options = {}) {
             model,
             roleName: args.role_name,
             threadId: args.thread_id,
-            title: `问答: ${prompt.slice(0, 48)}`,
+            title: `问答: ${redact(prompt).slice(0, 48)}`,
             promptPreview: prompt,
             cwd: args.cwd,
             filePaths: args.file_paths,
@@ -1006,12 +1033,12 @@ export function createMcpHandler(options = {}) {
             }),
           (res) => ({
             model: res.model || model,
-            summary: res.content ? res.content.slice(0, 160) : '完成问答响应',
+            summary: res.content ? redact(res.content) : '完成问答响应',
             detail: res.content || '完成问答响应',
           })
         );
         return toolTextResponse(
-          formatAskOutput(response, attachedFiles, { maxTokens: effectiveMaxTokens, adjustedNote }),
+          redact(formatAskOutput(response, attachedFiles, { maxTokens: effectiveMaxTokens, adjustedNote })),
           false
         );
       }
@@ -1093,12 +1120,12 @@ export function createMcpHandler(options = {}) {
             }),
           (res) => ({
             model: res.model || model,
-            summary: res.content ? res.content.slice(0, 160) : '完成文件评审',
+            summary: res.content ? redact(res.content) : '完成文件评审',
             detail: res.content || '完成文件评审',
           })
         );
         return toolTextResponse(
-          formatAskOutput(response, loaded.files, { maxTokens: effectiveMaxTokens, adjustedNote }),
+          redact(formatAskOutput(response, loaded.files, { maxTokens: effectiveMaxTokens, adjustedNote })),
           false
         );
       }
@@ -1135,7 +1162,7 @@ export function createMcpHandler(options = {}) {
           model: args.model || 'default',
           roleName: args.role_name,
           threadId: args.thread_id,
-          title: `Claude 执行: ${String(args.prompt || '').slice(0, 48)}`,
+          title: `Claude 执行: ${redact(args.prompt).slice(0, 48)}`,
           promptPreview: args.prompt,
           cwd: args.cwd,
         };
@@ -1145,7 +1172,7 @@ export function createMcpHandler(options = {}) {
             sessionId: typeof res === 'object' ? res.sessionId : undefined,
             cwd: typeof res === 'object' ? res.cwd : args.cwd,
             model: typeof res === 'object' ? res.model : args.model,
-            summary: (typeof res === 'object' && res.summary) || outputText.slice(0, 160),
+            summary: (typeof res === 'object' && res.summary) || redact(outputText),
             detail: outputText,
           };
         };
@@ -1172,7 +1199,7 @@ export function createMcpHandler(options = {}) {
             return toolTextResponse(outcome.text, false, outcome.record);
           }
           const outputText = typeof outcome.result === 'string' ? outcome.result : outcome.result.text;
-          return toolTextResponse(outputText, false);
+          return toolTextResponse(redact(outputText), false);
         }
 
         const result = await runTrackedDispatch(
@@ -1193,7 +1220,7 @@ export function createMcpHandler(options = {}) {
           { cwd: args.cwd }
         );
         const outputText = typeof result === 'string' ? result : result.text;
-        return toolTextResponse(outputText, false);
+        return toolTextResponse(redact(outputText), false);
       }
 
       if (toolName === 'claude_resume') {
@@ -1227,7 +1254,7 @@ export function createMcpHandler(options = {}) {
           model: args.model || 'default',
           roleName: args.role_name,
           threadId: args.thread_id,
-          title: `Claude 续跑: ${String(args.prompt || '').slice(0, 48)}`,
+          title: `Claude 续跑: ${redact(args.prompt).slice(0, 48)}`,
           promptPreview: args.prompt,
           sessionId: args.session_id,
           cwd: args.cwd,
@@ -1238,7 +1265,7 @@ export function createMcpHandler(options = {}) {
             sessionId: (typeof res === 'object' && res.sessionId) || args.session_id,
             cwd: typeof res === 'object' ? res.cwd : args.cwd,
             model: typeof res === 'object' ? res.model : args.model,
-            summary: (typeof res === 'object' && res.summary) || outputText.slice(0, 160),
+            summary: (typeof res === 'object' && res.summary) || redact(outputText),
             detail: outputText,
           };
         };
@@ -1265,7 +1292,7 @@ export function createMcpHandler(options = {}) {
             return toolTextResponse(outcome.text, false, outcome.record);
           }
           const outputText = typeof outcome.result === 'string' ? outcome.result : outcome.result.text;
-          return toolTextResponse(outputText, false);
+          return toolTextResponse(redact(outputText), false);
         }
 
         const result = await runTrackedDispatch(
@@ -1286,7 +1313,7 @@ export function createMcpHandler(options = {}) {
           { sessionId: args.session_id, cwd: args.cwd }
         );
         const outputText = typeof result === 'string' ? result : result.text;
-        return toolTextResponse(outputText, false);
+        return toolTextResponse(redact(outputText), false);
       }
 
       if (toolName === 'claude_task_status') {
@@ -1319,22 +1346,10 @@ export function createMcpHandler(options = {}) {
             all: Boolean(args.all),
             reason: args.reason,
           });
-          // 若指定了 cwd/role_name/all，顺手兜底收敛面板中可能残留的 working 状态
-          if (
-            typeof swarmStore.pauseWorkingTasks === 'function' &&
-            (args.all || args.role_name)
-          ) {
-            await swarmStore
-              .pauseWorkingTasks({
-                cwd: args.cwd,
-                roleName: args.role_name,
-                all: Boolean(args.all),
-                reason: args.reason,
-              })
-              .catch(() => {});
-          }
-          return toolTextResponse(cancelRes.text, false, {
+          return toolTextResponse(redact(cancelRes.text), false, {
             cancelled_count: cancelRes.cancelledCount,
+            already_finished_count: cancelRes.alreadyFinishedCount,
+            unconfirmed_count: cancelRes.unconfirmedCount,
             tasks: cancelRes.tasks,
           });
         }
@@ -1415,15 +1430,16 @@ export function createMcpHandler(options = {}) {
 
         const snapshot = await withLiveCoordinatorState(
           await swarmStore.updatePlan({
-            goal: args.goal,
-            threads: args.threads,
-            task: args.task,
+            goal: redactFields(args.goal, ['title', 'line']),
+            threads: Array.isArray(args.threads)
+              ? args.threads.map((thread) => redactFields(thread, ['title', 'goal'])) : args.threads,
+            task: redactFields(args.task, ['title', 'summary', 'role_name', 'roleName', 'model', 'harness']),
             cwd: args.cwd,
             active: args.active,
             mode: args.mode,
-            activationNote: args.activation_note,
-            roles: args.roles,
-            leaderName: args.leader_name,
+            activationNote: args.activation_note === undefined ? undefined : redact(args.activation_note),
+            roles: Array.isArray(args.roles) ? args.roles.map((role) => redactFields(role, ['name', 'model'])) : args.roles,
+            leaderName: args.leader_name === undefined ? undefined : redact(args.leader_name),
             conversationId: args.conversation_id,
             retireMembers: args.retire_members,
             resetBoard: args.reset_board,
@@ -1472,8 +1488,11 @@ export function createMcpHandler(options = {}) {
           if (args.all !== undefined && typeof args.all !== 'boolean') {
             return toolTextResponse('参数错误：all 必须是布尔值。', true);
           }
-          const preSnap = await swarmStore.getSnapshot(scope);
-          const resolvedCwd = args.cwd || preSnap.currentProject?.cwd || undefined;
+          const preSnap = await swarmStore.getSnapshot({ ...scope, requireExisting: true });
+          const projectKey = preSnap.currentProject.key;
+          const memberId = args.member_id?.trim();
+          const roleName = args.role_name?.trim();
+          const taskId = args.task_id?.trim();
           const hasSelector = Boolean(
             (args.task_id && args.task_id.trim()) ||
               (args.member_id && args.member_id.trim()) ||
@@ -1486,29 +1505,45 @@ export function createMcpHandler(options = {}) {
               true
             );
           }
-          if (typeof claudeWorker.cancelTasks === 'function') {
-            await claudeWorker.cancelTasks({
-              taskId: args.task_id,
-              cwd: resolvedCwd,
-              memberId: args.member_id,
-              roleName: args.role_name,
-              all: Boolean(args.all),
-              reason: args.reason || '已在面板手动暂停任务',
+          const targetedMembers = new Set(preSnap.members.filter((member) =>
+            memberId ? member.id === memberId : roleName && member.name === roleName
+          ).map((member) => member.id));
+          const hasWorkerId = taskId?.startsWith('ctask_');
+          const candidates = preSnap.tasks.filter((task) =>
+            (taskId ? hasWorkerId || task.id === taskId : args.all || targetedMembers.has(task.memberId)) &&
+            (task.state === 'working' || Boolean(taskId)));
+          const reason = redact(args.reason || '已在面板手动暂停任务');
+          let cancelResult = {
+            cancelledCount: 0, alreadyFinishedCount: 0, unconfirmedCount: 0, tasks: [],
+            text: '当前没有匹配条件且正在运行中的后台 Claude 任务。',
+          };
+          if (candidates.length && typeof claudeWorker.cancelTasks === 'function') {
+            cancelResult = await claudeWorker.cancelTasks({
+              taskId, boardTaskIds: candidates.map((task) => task.id),
+              cwd: preSnap.currentProject.cwd || undefined,
+              memberId, all: Boolean(args.all || roleName), reason,
             });
           }
-          const rawSnapshot =
-            typeof swarmStore.pauseWorkingTasks === 'function'
-              ? await swarmStore.pauseWorkingTasks({
-                  ...scope,
-                  cwd: resolvedCwd,
-                  memberId: args.member_id,
-                  roleName: args.role_name,
-                  all: Boolean(args.all),
-                  reason: args.reason || '已在面板手动暂停任务（可按 session_id 续跑）',
-                })
-              : await swarmStore.getSnapshot(scope);
-          const snapshot = await withLiveCoordinatorState(rawSnapshot);
-          return toolTextResponse(formatSwarmSnapshotText(snapshot), false, snapshot);
+          let rawSnapshot = await swarmStore.getSnapshot({ projectKey });
+          if (!hasWorkerId && candidates.some((task) => task.state === 'working')) {
+            rawSnapshot = await swarmStore.pauseWorkingTasks({
+              projectKey, boardGeneration: preSnap.boardGeneration,
+              taskIds: candidates.map((task) => task.id), reason,
+            });
+          }
+          const { pausedTaskIds = [], ...updatedBoard } = rawSnapshot;
+          const remaining = candidates.filter((task) => task.state === 'working' &&
+            rawSnapshot.tasks.some((item) => item.id === task.id && item.state === 'working'));
+          const workerBoardIds = new Set(cancelResult.tasks.map((task) => task.board_task_id));
+          const unconfirmedBoardCount = hasWorkerId ? 0 : remaining.filter((task) => !workerBoardIds.has(task.id)).length;
+          cancelResult = { ...cancelResult, boardPausedCount: pausedTaskIds.length, unconfirmedBoardCount };
+          const snapshot = await withLiveCoordinatorState(updatedBoard);
+          const text = [cancelResult.text,
+            pausedTaskIds.length ? `已将 ${pausedTaskIds.length} 条手工或残留任务记录标为暂停。` : '',
+            unconfirmedBoardCount ? `还有 ${unconfirmedBoardCount} 条进行中任务未确认可暂停。` : '',
+            formatSwarmSnapshotText(snapshot),
+          ].filter(Boolean).join('\n');
+          return toolTextResponse(redact(text), false, { ...snapshot, cancelResult });
         }
         const rawSnapshot =
           action === 'clear'
@@ -1658,6 +1693,7 @@ export function createMcpHandler(options = {}) {
   return {
     handleMessage,
     client,
+    claudeWorker,
     swarmStore,
     logError,
   };
@@ -1691,9 +1727,19 @@ export function startStdioServer(options = {}) {
   }
 
   let buffer = '';
+  const ownsStdio = stdin === process.stdin;
+  let stopping;
+  let outputClosed = false;
+
+  function shutdown() {
+    stopping ??= Promise.resolve().then(() => handler.claudeWorker.shutdown?.()).then((remaining) => {
+      if (remaining) handler.logError(`服务关闭时有 ${remaining} 项任务未能确认停止或落盘。`);
+    }).catch((err) => handler.logError(`关闭时清理后台任务失败：${err?.message || String(err)}`));
+    return stopping;
+  }
 
   function sendResponse(payload) {
-    stdout.write(`${JSON.stringify(payload)}\n`);
+    if (!outputClosed) stdout.write(`${JSON.stringify(payload)}\n`);
   }
 
   /**
@@ -1748,11 +1794,35 @@ export function startStdioServer(options = {}) {
       dispatchLine(buffer);
       buffer = '';
     }
+    if (ownsStdio) void shutdown();
   });
 
   stdin.on('error', (err) => {
     handler.logError(`标准输入流错误：${err?.message || String(err)}`);
+    if (ownsStdio) void shutdown();
   });
+
+  if (ownsStdio) {
+    const handleInterrupt = () => stopOnSignal(130);
+    const handleTerminate = () => stopOnSignal(143);
+    function removeSignalHandlers() {
+      process.off('SIGINT', handleInterrupt);
+      process.off('SIGTERM', handleTerminate);
+    }
+    function stopOnSignal(code) {
+      stdin.pause();
+      void shutdown().finally(() => process.exit(code));
+    }
+    process.on('SIGINT', handleInterrupt);
+    process.on('SIGTERM', handleTerminate);
+    stdout.on('error', (err) => {
+      outputClosed = true;
+      if (err.code !== 'EPIPE') handler.logError(`标准输出流错误：${err.message}`);
+      stdin.destroy();
+      void shutdown();
+    });
+    stdin.once('close', () => { void shutdown().finally(removeSignalHandlers); });
+  }
 
   return handler;
 }

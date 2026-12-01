@@ -13,6 +13,7 @@ import https from 'node:https';
 
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:3425';
 export const DEFAULT_TIMEOUT_MS = 600000;
+export const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 /** 支持的推理强度档位枚举 */
@@ -79,28 +80,34 @@ function nativeHttpFetch(rawUrl, { method = 'GET', headers = {}, body, signal } 
                 return;
               }
               const chunks = [];
+              let bytes = 0;
               let bodySettled = false;
-              const onBodyAbort = () => {
+              const fail = (err) => {
                 if (bodySettled) return;
                 bodySettled = true;
+                signal?.removeEventListener('abort', onBodyAbort);
+                chunks.length = 0;
+                rejectText(err);
                 res.destroy();
-                rejectText(createAbortError());
               };
+              const onBodyAbort = () => fail(createAbortError());
+              const failSize = () => fail(new Error('Magpie 网关响应体超过 32 MiB 上限。'));
               signal?.addEventListener('abort', onBodyAbort, { once: true });
+              res.on('error', (err) => fail(signal?.aborted ? createAbortError() : err));
+              if (Number(res.headers['content-length']) > MAX_RESPONSE_BYTES) {
+                failSize();
+                return;
+              }
               res.on('data', (chunk) => {
-                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                bytes += chunk.length;
+                if (bytes > MAX_RESPONSE_BYTES) failSize();
+                else if (!bodySettled) chunks.push(chunk);
               });
               res.on('end', () => {
                 if (bodySettled) return;
                 bodySettled = true;
                 signal?.removeEventListener('abort', onBodyAbort);
                 resolveText(Buffer.concat(chunks).toString('utf8'));
-              });
-              res.on('error', (err) => {
-                if (bodySettled) return;
-                bodySettled = true;
-                signal?.removeEventListener('abort', onBodyAbort);
-                rejectText(signal?.aborted ? createAbortError() : err);
               });
             }),
         });
@@ -149,6 +156,13 @@ export function normalizeEffort(rawEffort) {
  * @param {string} [apiKey] 当前配置的 API Key
  * @returns {string} 脱敏后的文本
  */
+const AUTH_ENV_NAMES = new Set(['MAGPIE_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']);
+
+export function readAuthEnvEntries(env = process.env) {
+  return Object.entries(env).filter(([name, value]) =>
+    AUTH_ENV_NAMES.has(name.toUpperCase()) && typeof value === 'string');
+}
+
 export function sanitizeSecret(text, apiKey = '') {
   let result = String(text ?? '');
   const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
@@ -166,6 +180,15 @@ export function sanitizeSecret(text, apiKey = '') {
  * @param {string} [rawUrl]
  * @returns {string}
  */
+export function diagnosticUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return '无效的网关地址';
+  }
+}
+
 export function normalizeBaseUrl(rawUrl) {
   const value = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : DEFAULT_BASE_URL;
   return value.replace(/\/+$/, '');
@@ -192,7 +215,7 @@ export function parseTimeoutMs(rawTimeout) {
  * @param {string} rawBody
  * @returns {string}
  */
-function extractErrorSummary(rawBody) {
+function extractErrorSummary(rawBody, apiKey) {
   const trimmed = (rawBody || '').trim();
   if (!trimmed) {
     return '';
@@ -205,34 +228,34 @@ function extractErrorSummary(rawBody) {
       (typeof parsed?.error === 'string' ? parsed.error : '') ||
       parsed?.detail;
     if (typeof detail === 'string' && detail.trim()) {
-      return detail.trim().slice(0, 400);
+      return sanitizeSecret(detail.trim(), apiKey).slice(0, 400);
     }
   } catch {
     // 非 JSON 响应体，直接截取纯文本
   }
-  return trimmed.slice(0, 400);
+  return sanitizeSecret(trimmed, apiKey).slice(0, 400);
 }
 
 /**
  * 根据 HTTP 状态码生成清晰中文错误提示。
  */
-function buildHttpErrorMessage(status, statusText, rawBody, url, apiKey) {
-  const summary = sanitizeSecret(extractErrorSummary(rawBody), apiKey);
+function buildHttpErrorMessage(status, statusText, rawBody, safeUrl, apiKey) {
+  const summary = extractErrorSummary(rawBody, apiKey);
   const detailSuffix = summary ? ` 详情：${summary}` : '';
 
   if (status === 401 || status === 403) {
-    return `Magpie 网关鉴权失败（HTTP ${status}，${url}），请检查环境变量 MAGPIE_API_KEY 是否正确配置。${detailSuffix}`;
+    return `Magpie 网关鉴权失败（HTTP ${status}，${safeUrl}），请检查环境变量 MAGPIE_API_KEY 是否正确配置。${detailSuffix}`;
   }
   if (status === 404) {
-    return `Magpie 网关接口不存在（HTTP 404，${url}），请确认 MAGPIE_BASE_URL 与协议路径是否匹配。${detailSuffix}`;
+    return `Magpie 网关接口不存在（HTTP 404，${safeUrl}），请确认 MAGPIE_BASE_URL 与协议路径是否匹配。${detailSuffix}`;
   }
   if (status === 429) {
-    return `Magpie 网关触发限流或配额不足（HTTP 429，${url}），请稍后重试。${detailSuffix}`;
+    return `Magpie 网关触发限流或配额不足（HTTP 429，${safeUrl}），请稍后重试。${detailSuffix}`;
   }
   if (status >= 500) {
-    return `Magpie 网关服务端异常（HTTP ${status} ${statusText || ''}，${url}），请检查本机 Magpie 日志或上游模型状态。${detailSuffix}`;
+    return `Magpie 网关服务端异常（HTTP ${status} ${statusText || ''}，${safeUrl}），请检查本机 Magpie 日志或上游模型状态。${detailSuffix}`;
   }
-  return `Magpie 网关请求失败（HTTP ${status} ${statusText || ''}，${url}）。${detailSuffix}`;
+  return `Magpie 网关请求失败（HTTP ${status} ${statusText || ''}，${safeUrl}）。${detailSuffix}`;
 }
 
 /**
@@ -335,6 +358,7 @@ export class MagpieClient {
    */
   async requestJson(endpointPath, { method = 'GET', body, protocol = this.protocol } = {}) {
     const url = `${this.baseUrl}${endpointPath}`;
+    const safeUrl = diagnosticUrl(url);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
@@ -355,18 +379,18 @@ export class MagpieClient {
       clearTimeout(timer);
       if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
         throw new Error(
-          `请求 Magpie 网关超时（超过 ${this.timeoutMs} ms，地址：${url}），可尝试增大 MAGPIE_TIMEOUT_MS 或检查模型响应速度。`
+          `请求 Magpie 网关超时（超过 ${this.timeoutMs} ms，地址：${safeUrl}），可尝试增大 MAGPIE_TIMEOUT_MS 或检查模型响应速度。`
         );
       }
       const causeCode = err?.cause?.code || err?.code || '';
       const rawReason = sanitizeSecret(err?.cause?.message || err?.message || String(err), this.apiKey);
       if (causeCode === 'ECONNREFUSED') {
         throw new Error(
-          `无法连接到本机 Magpie 网关（${url}，连接被拒绝），请确认 Magpie 服务已启动且端口配置正确。`
+          `无法连接到本机 Magpie 网关（${safeUrl}，连接被拒绝），请确认 Magpie 服务已启动且端口配置正确。`
         );
       }
       throw new Error(
-        `请求 Magpie 网关网络失败（${url}）：${rawReason}。请检查本机 Magpie 服务状态与 MAGPIE_BASE_URL。`
+        `请求 Magpie 网关网络失败（${safeUrl}）：${rawReason}。请检查本机 Magpie 服务状态与 MAGPIE_BASE_URL。`
       );
     }
 
@@ -377,11 +401,11 @@ export class MagpieClient {
       clearTimeout(timer);
       if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
         throw new Error(
-          `读取 Magpie 网关响应超时（超过 ${this.timeoutMs} ms，地址：${url}）。`
+          `读取 Magpie 网关响应超时（超过 ${this.timeoutMs} ms，地址：${safeUrl}）。`
         );
       }
       throw new Error(
-        `读取 Magpie 网关响应失败（${url}）：${sanitizeSecret(err?.message || String(err), this.apiKey)}`
+        `读取 Magpie 网关响应失败（${safeUrl}）：${sanitizeSecret(err?.message || String(err), this.apiKey)}`
       );
     } finally {
       clearTimeout(timer);
@@ -389,7 +413,7 @@ export class MagpieClient {
 
     if (!response.ok) {
       throw new Error(
-        buildHttpErrorMessage(response.status, response.statusText, rawText, url, this.apiKey)
+        buildHttpErrorMessage(response.status, sanitizeSecret(response.statusText, this.apiKey), rawText, safeUrl, this.apiKey)
       );
     }
 
@@ -401,7 +425,7 @@ export class MagpieClient {
       return JSON.parse(rawText);
     } catch {
       throw new Error(
-        `Magpie 网关返回了无法解析的非 JSON 响应（${url}）：${sanitizeSecret(rawText.slice(0, 200), this.apiKey)}`
+        `Magpie 网关返回了无法解析的非 JSON 响应（${safeUrl}）：${sanitizeSecret(rawText, this.apiKey).slice(0, 200)}`
       );
     }
   }

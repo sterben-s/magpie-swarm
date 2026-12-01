@@ -100,14 +100,14 @@ async function readTailLines(filePath, maxBytes = TAIL_READ_BYTES) {
 /**
  * 将主控最近一次工具调用转为精简可读的中文活动文案。
  */
-function describeCoordinatorToolCall(tc) {
+function describeCoordinatorToolCall(tc, redact) {
   if (!tc || typeof tc !== 'object') return '';
   const name = String(tc.name || '').trim();
   const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
 
   if (name === 'update_focus') {
     const focus = unwrapJsonField(args.focus);
-    return typeof focus === 'string' && focus.trim() ? truncateText(focus.trim(), 56) : '';
+    return typeof focus === 'string' && focus.trim() ? truncateText(redact(focus), 56) : '';
   }
   if (name === 'call_mcp_tool') {
     const toolName = String(unwrapJsonField(args.ToolName) || '').trim();
@@ -117,14 +117,14 @@ function describeCoordinatorToolCall(tc) {
     if (toolName === 'magpie_swarm_plan') return '正在更新协同计划...';
     if (toolName === 'magpie_swarm_board') return '正在查看调度看板...';
     if (toolName === 'magpie_ask' || toolName === 'magpie_review_files') return '正在委派评审/分析任务...';
-    if (toolName) return `正在调用外部工具（${truncateText(toolName, 28)}）...`;
+    if (toolName) return `正在调用外部工具（${truncateText(redact(toolName), 28)}）...`;
   }
   if (name === 'read_file') return '正在查阅关键材料...';
   if (name === 'write_file' || name === 'edit_file') return '正在整理文档或配置...';
   if (name === 'run_command') {
     const summary = unwrapJsonField(args.toolSummary);
     if (typeof summary === 'string' && summary.trim()) {
-      return `正在执行：${truncateText(summary.trim(), 40)}`;
+      return `正在执行：${truncateText(redact(summary), 40)}`;
     }
     return '正在运行检查命令...';
   }
@@ -141,7 +141,7 @@ function describeCoordinatorToolCall(tc) {
  */
 export function analyzeTranscriptEvents(
   events,
-  { fileMtimeMs, nowMs = Date.now(), staleMs = STALE_WORKING_MS } = {}
+  { fileMtimeMs, nowMs = Date.now(), staleMs = STALE_WORKING_MS, redact = (text) => text } = {}
 ) {
   if (!Array.isArray(events) || events.length === 0) {
     return null;
@@ -194,10 +194,10 @@ export function analyzeTranscriptEvents(
     const calls = Array.isArray(ev?.tool_calls) ? ev.tool_calls : [];
     for (const tc of calls) {
       if (tc?.name === 'update_focus') {
-        const text = describeCoordinatorToolCall(tc);
+        const text = describeCoordinatorToolCall(tc, redact);
         if (text) latestFocus = text;
       } else {
-        const desc = describeCoordinatorToolCall(tc);
+        const desc = describeCoordinatorToolCall(tc, redact);
         if (desc) latestToolActivity = desc;
       }
     }
@@ -383,7 +383,7 @@ export function createCoordinatorMonitor(options = {}) {
    * 读取指定项目仓的主控实时运行状态（优先使用已绑定的 conversationId；
    * 若未绑定或同项目已有更新的活跃主控会话接手，则自动切换到最新会话）。
    */
-  async function probeCoordinatorState({ cwd, conversationId, hasWorkingWorkers = false } = {}) {
+  async function probeCoordinatorState({ cwd, conversationId, hasWorkingWorkers = false, redact } = {}) {
     let cid = typeof conversationId === 'string' ? conversationId.trim() : '';
     let discovered = false;
 
@@ -418,6 +418,7 @@ export function createCoordinatorMonitor(options = {}) {
       fileMtimeMs: data.mtimeMs,
       nowMs: nowFn(),
       staleMs: effectiveStaleMs,
+      redact,
     });
     if (!state) {
       return null;

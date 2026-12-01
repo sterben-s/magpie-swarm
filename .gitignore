@@ -1,10 +1,19 @@
 # 运行时私有状态与临时文件（严禁提交至公开仓库）
+.magpie-handoff/
 .swarm-state.json
-.swarm-state.*.tmp
+swarm-state.json
 .sessions.json
-.sessions.*.tmp
+sessions.json
 .claude-tasks.json
-.claude-tasks.*.tmp
+claude-tasks.json
+*swarm-state.*.tmp
+*sessions.*.tmp
+*claude-tasks.*.tmp
+*swarm-state.json.lock*
+*sessions.json.lock*
+*claude-tasks.json.lock*
+.magpie-install-*/
+magpie-bridge.bak.*/
 
 # 本地打包产物与依赖
 release/

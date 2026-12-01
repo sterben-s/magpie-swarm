@@ -8,14 +8,18 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { PassThrough } from 'node:stream';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { PassThrough, Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { MagpieClient, sanitizeSecret } from '../src/magpie-client.mjs';
 import { createMcpHandler, startStdioServer } from '../src/server.mjs';
 import { readTextFilesForContext } from '../src/file-context.mjs';
 import {
+  buildClaudeChildEnv,
   buildClaudeCliArgs,
   createClaudeWorker,
   createTodoProgressTracker,
@@ -26,8 +30,12 @@ import {
   parseClaudeJsonOutput,
   resolveClaudeBin,
   resolveEffectivePermissionMode,
+  readManagedSessions,
+  readManagedTasks,
+  upsertManagedTask,
 } from '../src/claude-worker.mjs';
-import { createCoordinatorMonitor } from '../src/coordinator-monitor.mjs';
+import { isPidAlive, withFileTransaction, writeJsonAtomically } from '../src/file-transaction.mjs';
+import { analyzeTranscriptEvents, createCoordinatorMonitor } from '../src/coordinator-monitor.mjs';
 import { createSwarmStore } from '../src/swarm-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -595,6 +603,7 @@ if (stdinPrompt.includes('sleep-timeout')) {
         ANTHROPIC_AUTH_TOKEN: '',
         ANTHROPIC_API_KEY: '',
         MAGPIE_API_KEY: '',
+        CLAUDE_DEFAULT_PERMISSION_MODE: '',
       }),
     });
     const swarmStore = createSwarmStore({ stateFile: path.join(tempDir, '.swarm-state.json') });
@@ -690,11 +699,8 @@ if (stdinPrompt.includes('sleep-timeout')) {
     assert.equal(invocations[0].ANTHROPIC_AUTH_TOKEN, 'magpie-local');
     assert.equal(invocations[0].stdinPrompt, '生成首页组件');
     assert.ok(invocations[0].args.includes('-p'));
-    assert.ok(invocations[0].args.includes('--settings'));
-    const settingsIdx = invocations[0].args.indexOf('--settings');
-    const parsedSettings = JSON.parse(invocations[0].args[settingsIdx + 1]);
-    assert.equal(parsedSettings.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:3425');
-    assert.equal(parsedSettings.env.ANTHROPIC_AUTH_TOKEN, 'magpie-local');
+    assert.ok(!invocations[0].args.includes('--settings'));
+    assert.ok(!JSON.stringify(invocations[0].args).includes('magpie-local'));
     assert.ok(invocations[0].args.includes('--allowedTools'));
     assert.ok(invocations[0].args.includes('Read,Edit,Bash'));
     assert.ok(invocations[0].args.includes('--permission-mode'));
@@ -724,7 +730,7 @@ if (stdinPrompt.includes('sleep-timeout')) {
       getEnv: () => ({
         ...process.env,
         CLAUDE_BIN: mockBin,
-        ANTHROPIC_AUTH_TOKEN: 'sk-leak-test-999',
+        MAGPIE_API_KEY: 'sk-leak-test-999',
       }),
     });
     const handlerWithKey = createMcpHandler({ claudeWorker: workerWithKey, swarmStore, logError: () => {} });
@@ -1677,7 +1683,7 @@ setInterval(() => {}, 1000);
       getEnv: () => ({
         ...process.env,
         CLAUDE_BIN: mockBin,
-        ANTHROPIC_AUTH_TOKEN: 'sk-timeout-secret-777',
+        MAGPIE_API_KEY: 'sk-timeout-secret-777',
       }),
     });
 
@@ -2129,6 +2135,11 @@ setTimeout(() => {
       title: '模拟崩溃遗留任务',
     });
     assert.ok(dStale.taskId);
+    const legacyState = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    const legacyTask = Object.values(legacyState.projects).flatMap((bucket) => bucket.tasks)
+      .find((item) => item.id === dStale.taskId);
+    delete legacyTask.ownerPid;
+    await fs.writeFile(stateFile, JSON.stringify(legacyState));
     const reconciled = await swarmStore.reconcileStaleWorking();
     assert.equal(reconciled.members.find((m) => m.id === 'coordinator').status, 'idle');
     assert.equal(reconciled.members.find((m) => m.name === '残留任务').status, 'idle');
@@ -3063,7 +3074,7 @@ test('零 Token 后台哨兵 wait-tasks.mjs：全部终态唤醒、--any 任一�
     assert.equal(anyRes.code, 0);
     assert.match(anyRes.stdout, /任一完成即唤醒/);
     assert.match(anyRes.stdout, /ctask_c \| 状态: done/);
-    assert.match(anyRes.stdout, /仍在后台运行的任务（1 个）：ctask_d/);
+    assert.match(anyRes.stdout, /仍需等待的任务（1 个）：ctask_d/);
     const nextCmdLine = anyRes.stdout
       .split(/\r?\n/)
       .find((line) => line.includes('wait-tasks.mjs') && line.includes('ctask_d'));
@@ -3284,7 +3295,7 @@ setInterval(() => {}, 1000);
     });
     assert.equal(cancelA.result.isError, undefined);
     assert.equal(cancelA.result.structuredContent?.cancelled_count, 1);
-    assert.match(cancelA.result.content[0].text, /已安全暂停 1 个运行中的后台任务/);
+    assert.match(cancelA.result.content[0].text, /已暂停 1 个，已结束 0 个，未确认退出 0 个/);
     assert.match(cancelA.result.content[0].text, /pause-sess-A/);
 
     // 查 A 的任务状态：应为 paused（非 error）且保留断点与续跑命令
@@ -3363,6 +3374,7 @@ test('跨平台一键安装脚本 install-plugin.mjs：正确渲染通用模板�
           'http://127.0.0.1:4000',
           '--permission-mode',
           'acceptEdits',
+          '--skip-check',
         ],
         { stdio: ['ignore', 'pipe', 'pipe'] }
       );
@@ -3378,7 +3390,7 @@ test('跨平台一键安装脚本 install-plugin.mjs：正确渲染通用模板�
       child.on('close', (code) => resolve({ code, stdout, stderr }));
     });
     assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /Magpie Swarm 插件安装完成/);
+    assert.match(res.stdout, /Magpie Swarm 插件配置已写入/);
 
     const mcpCfg = JSON.parse(await fs.readFile(path.join(targetDir, 'mcp_config.json'), 'utf8'));
     const srv = mcpCfg.mcpServers['magpie-bridge'];
@@ -3394,7 +3406,900 @@ test('跨平台一键安装脚本 install-plugin.mjs：正确渲染通用模板�
     assert.ok(!skillText.includes('{{'));
     assert.match(skillText, /wait-tasks\.mjs/);
     assert.match(skillText, /--store/);
+    assert.match(skillText, /magpie_swarm_plan.*紧接调用 `magpie_swarm_board\(\{ cwd \}\)`/);
+    assert.match(skillText, /\.magpie-handoff\/.*\.gitignore/);
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
+});
+
+const SPRINT = 'v2.0.1';
+const INSTALL_SCRIPT = path.resolve(__dirname, '../scripts/install-plugin.mjs');
+const SWARM_MODULE = new URL('../src/swarm-store.mjs', import.meta.url).href;
+const WORKER_MODULE = new URL('../src/claude-worker.mjs', import.meta.url).href;
+
+async function testDirectory(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-v201-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function runNode(args, options) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, args, { timeout: 15_000, ...options }, (error, stdout, stderr) => {
+      resolve({ code: error ? error.code : 0, stdout, stderr });
+    });
+  });
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function until(assertion, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await assertion();
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
+}
+
+async function callTool(handler, name, args) {
+  const reply = await handler.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name, arguments: args } });
+  return reply.result;
+}
+
+test(`${SPRINT} 跨进程并发写入三种存储，回收陈旧锁且保留在线任务`, async (t) => {
+  const dir = await testDirectory(t);
+  const stateFile = path.join(dir, 'swarm-state.json');
+  const sessionsFile = path.join(dir, 'sessions.json');
+  const tasksFile = path.join(dir, '.claude-tasks.json');
+  // Use an absent PID outside the usual allocation range so Windows cannot
+  // immediately recycle a just-exited test child's PID for a contender.
+  const absentPid = 2 ** 31 - 4;
+  assert.equal(isPidAlive(absentPid), false);
+  const staleAt = Date.now() - 60_000;
+  await fs.writeFile(`${stateFile}.lock`, JSON.stringify({ pid: absentPid, createdAt: staleAt, staleMs: 30_000 }));
+  await fs.writeFile(`${stateFile}.lock.lock`, String(absentPid));
+  await fs.utimes(`${stateFile}.lock.lock`, new Date(staleAt), new Date(staleAt));
+  const producer = `
+    import path from 'node:path';
+    import { createSwarmStore } from ${JSON.stringify(SWARM_MODULE)};
+    import { upsertManagedSession, upsertManagedTask } from ${JSON.stringify(WORKER_MODULE)};
+    const [dir, worker] = process.argv.slice(1);
+    const store = createSwarmStore({ stateFile: path.join(dir, 'swarm-state.json') });
+    for (let i = 0; i < 7; i++) {
+      const id = worker + '-' + i;
+      await Promise.all([
+        store.startDispatch({ cwd: path.join(dir, worker), title: id, toolName: 'claude_run', harness: 'claude-cli' }),
+        upsertManagedSession({ session_id: id }, path.join(dir, 'sessions.json')),
+        upsertManagedTask({ task_id: id, status: 'running', owner_pid: process.pid }, path.join(dir, '.claude-tasks.json')),
+      ]);
+    }
+    process.stdout.write('ready\\n');
+    if (worker === 'live') process.stdin.resume();
+  `;
+  const live = spawn(process.execPath, ['--input-type=module', '-e', producer, dir, 'live']);
+  const liveClosed = once(live, 'close');
+  t.after(() => { live.stdin.end(); return liveClosed; });
+  const ready = Promise.race([
+    once(live.stdout, 'data'), liveClosed.then(() => { throw new Error('在线实例没有启动'); }),
+  ]);
+  const other = await Promise.all(['dead-a', 'dead-b'].map((id) => runNode(['--input-type=module', '-e', producer, dir, id])));
+  for (const result of other) assert.equal(result.code, 0, result.stderr);
+  await ready;
+  assert.equal((await readManagedSessions(sessionsFile)).length, 21);
+  assert.equal((await readManagedTasks(tasksFile)).length, 21);
+  const store = createSwarmStore({ stateFile });
+  const reconciled = await store.reconcileStaleWorking();
+  assert.equal(reconciled.projects.length, 3);
+  const liveBoard = await store.getSnapshot({ cwd: path.join(dir, 'live') });
+  assert.equal(liveBoard.tasks.length, 7);
+  assert.ok(liveBoard.tasks.every((row) => row.state === 'working' && row.ownerPid === live.pid));
+  assert.equal(liveBoard.members.find((member) => member.id !== 'coordinator').status, 'working');
+  const deadBoard = await store.getSnapshot({ cwd: path.join(dir, 'dead-a') });
+  assert.equal(deadBoard.tasks.filter((row) => row.state === 'error').length, 7);
+  const worker = createClaudeWorker({ sessionsFile, tasksFile });
+  assert.equal((await worker.getTaskStatus({ taskId: 'live-0' })).record.status, 'running');
+  assert.equal((await worker.getTaskStatus({ taskId: 'dead-a-0' })).record.status, 'error');
+  const cancel = await worker.cancelTasks({ taskId: 'live-0' });
+  assert.equal(cancel.cancelledCount, 0);
+  assert.equal(cancel.unconfirmedCount, 1);
+  assert.equal((await fs.readdir(dir)).filter((name) => /\.(lock|tmp)$/.test(name)).length, 0);
+  live.stdin.end();
+  await liveClosed;
+});
+
+test(`${SPRINT} 活跃文件锁超龄时仍独占，事务异常后释放`, async (t) => {
+  const dir = await testDirectory(t);
+  const file = path.join(dir, 'state.json');
+  const entered = deferred();
+  const release = deferred();
+  const holder = withFileTransaction(file, async () => {
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(`${file}.lock`, old, old);
+    entered.resolve();
+    await release.promise;
+    throw new Error('fixture aborted');
+  });
+  const rejects = assert.rejects(holder, /fixture aborted/);
+  await entered.promise;
+  const module = new URL('../src/file-transaction.mjs', import.meta.url).href;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { withFileTransaction } from ${JSON.stringify(module)};
+    console.log('trying');
+    await withFileTransaction(process.argv[1], () => console.log('acquired'));
+  `, file], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = once(child, 'close');
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  try {
+    await until(() => assert.match(output, /trying/));
+    await delay(120);
+    assert.doesNotMatch(output, /acquired/);
+  } finally {
+    release.resolve();
+    await rejects;
+    await closed;
+  }
+  assert.match(output, /acquired/);
+  await assert.rejects(fs.stat(`${file}.lock`), { code: 'ENOENT' });
+});
+
+test(`${SPRINT} MCP 实例退出后，另一实例从磁盘回读节流保存的断点`, async (t) => {
+  const dir = await testDirectory(t);
+  const sessionsFile = path.join(dir, 'sessions.json');
+  const tasksFile = path.join(dir, 'worker-tasks.json');
+  const producer = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { createClaudeWorker } from ${JSON.stringify(WORKER_MODULE)};
+    const [cwd, sessionsFile, tasksFile] = process.argv.slice(1);
+    process.stdin.resume();
+    const worker = createClaudeWorker({ sessionsFile, tasksFile, runProcess: ({ onProgress }) => {
+      onProgress({ sessionId: 'shared-checkpoint', activity: '开始读取' });
+      onProgress({ sessionId: 'shared-checkpoint', activity: '已写入索引',
+        recentTools: ['Edit: search.mjs'], touchedFiles: ['search.mjs'], lastAssistantText: '索引可供接续' });
+      return new Promise(() => {});
+    } });
+    await worker.startTask({ cwd, prompt: 'fixture', waitMs: 0 });
+  `, dir, sessionsFile, tasksFile], { stdio: ['pipe', 'ignore', 'inherit'] });
+  const closed = once(producer, 'close');
+  const observer = createClaudeWorker({ sessionsFile, tasksFile });
+  let stored;
+  try {
+    stored = await until(async () => {
+      const [record] = await readManagedTasks(tasksFile);
+      assert.equal(record?.activity, '已写入索引');
+      return record;
+    }, 6000);
+    assert.equal(stored.status, 'running');
+    assert.equal(stored.owner_pid, producer.pid);
+    const online = await observer.getTaskStatus({ taskId: stored.task_id });
+    assert.equal(online.record.status, 'running');
+    assert.match(online.text, /已写入索引/);
+  } finally {
+    producer.stdin.end();
+    await closed;
+  }
+  const offline = await observer.getTaskStatus({ sessionId: stored.session_id });
+  assert.equal(offline.record.status, 'error');
+  assert.deepEqual(offline.record.checkpoint, {
+    sessionId: 'shared-checkpoint', activity: '已写入索引', recentTools: ['Edit: search.mjs'],
+    touchedFiles: ['search.mjs'], lastAssistantText: '索引可供接续',
+  });
+  assert.match(offline.text, /结构化断点摘要[\s\S]*shared-checkpoint[\s\S]*已写入索引[\s\S]*Edit: search\.mjs[\s\S]*已改动文件: search\.mjs/);
+  assert.equal((await readManagedTasks(tasksFile))[0].status, 'running');
+});
+
+test(`${SPRINT} 同模型双角色会话隔离，清退只更新当前分仓`, async (t) => {
+  const dir = await testDirectory(t);
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const model = 'same-model';
+  const roles = ['编码', '验收'].map((name) => ({ name, model }));
+  const cwd = path.join(dir, 'a');
+  const otherCwd = path.join(dir, 'b');
+  await store.updatePlan({ cwd: otherCwd, active: true, roles });
+  await store.updatePlan({ cwd, active: true, roles });
+  const dispatch = (roleName) => store.startDispatch({ cwd, roleName, model, harness: 'claude-cli', toolName: 'claude_run' });
+  const [coding, review] = await Promise.all([dispatch('编码'), dispatch('验收')]);
+  await store.finishDispatch(review, { ok: true, cwd, model, sessionId: 'review-session' });
+  await store.finishDispatch(coding, { ok: true, cwd, model, sessionId: 'coding-session' });
+  let snapshot = await store.getSnapshot({ cwd });
+  assert.deepEqual(snapshot.activations.find((item) => item.cwd === cwd).roles,
+    [{ ...roles[0], sessionId: 'coding-session' }, { ...roles[1], sessionId: 'review-session' }]);
+  snapshot = await store.updatePlan({ retireMembers: ['*'] });
+  assert.deepEqual(snapshot.activations.find((item) => item.cwd === cwd).roles, []);
+  assert.deepEqual(snapshot.activations.find((item) => item.cwd === otherCwd).roles, roles);
+});
+
+test(`${SPRINT} 分仓变更拒绝未知或冲突选择器，清空代次阻止旧任务复写`, async (t) => {
+  const dir = await testDirectory(t);
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const cwd = path.join(dir, 'workspace');
+  const dispatch = () => store.startDispatch({ cwd, model: 'same-model', roleName: '研发', harness: 'claude-cli', toolName: 'claude_run' });
+  const old = await dispatch();
+  const before = await store.getSnapshot({ cwd });
+  for (const scope of [{ projectKey: 'absent' }, { cwd: path.join(dir, 'absent') }]) {
+    await assert.rejects(store.clear(scope), /分仓不存在/);
+    await assert.rejects(store.archiveMember(old.memberId, scope), /分仓不存在/);
+    await assert.rejects(store.archiveErrors(scope), /分仓不存在/);
+    await assert.rejects(store.pauseWorkingTasks({ ...scope, all: true }), /分仓不存在/);
+  }
+  await assert.rejects(store.clear({ projectKey: before.currentProject.key, cwd: path.join(dir, 'absent') }), /选择器冲突/);
+  assert.deepEqual(await store.getSnapshot({ cwd }), before);
+  const cleared = await store.clear({ cwd });
+  assert.equal(cleared.boardGeneration, before.boardGeneration + 1);
+  const next = await dispatch();
+  const fresh = await store.getSnapshot({ cwd });
+  await store.finishDispatch(old, { ok: true, cwd, sessionId: 'stale-session', summary: 'stale-summary' });
+  await store.updateDispatchProgress(old, { activity: 'stale-progress' });
+  assert.deepEqual(await store.getSnapshot({ cwd }), fresh);
+  const reset = await store.updatePlan({ cwd, resetBoard: true });
+  assert.equal(reset.boardGeneration, cleared.boardGeneration + 1);
+  await store.finishDispatch(next, { ok: true, cwd, summary: 'stale-summary' });
+  assert.deepEqual(await store.getSnapshot({ cwd }), reset);
+  const clearingAll = await dispatch();
+  const empty = await store.clear({ clearAll: true });
+  await store.finishDispatch(clearingAll, { ok: true, cwd, summary: 'stale-summary' });
+  assert.deepEqual(await store.getSnapshot(), empty);
+  const promoted = await store.startDispatch({ model: 'legacy', toolName: 'magpie_ask', harness: 'magpie-api' });
+  await store.updatePlan({ cwd, active: true });
+  await store.finishDispatch(promoted, { ok: true, summary: '完成旧默认仓任务' });
+  assert.equal((await store.getSnapshot({ cwd })).tasks[0].state, 'done');
+  const newProject = await store.updatePlan({ cwd: path.join(dir, 'new-project') });
+  assert.equal(newProject.boardGeneration, empty.boardGeneration);
+});
+
+test(`${SPRINT} 异步回执带自定义任务库，首个会话立即落盘并节流更新断点`, async (t) => {
+  const dir = await testDirectory(t);
+  const tasksFile = path.join(dir, 'installed data', '.claude-tasks.json');
+  const dispatched = deferred();
+  const finish = deferred();
+  const worker = createClaudeWorker({
+    sessionsFile: path.join(dir, 'sessions.json'), tasksFile,
+    runProcess: ({ onProgress }) => { dispatched.resolve(onProgress); return finish.promise; },
+  });
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const handler = createMcpHandler({ claudeWorker: worker, swarmStore: store, coordinatorMonitor: null });
+  const start = await callTool(handler, 'claude_run', { cwd: dir, prompt: 'fixture', async: true });
+  assert.match(start.content[0].text, /--store .*installed data\/\.claude-tasks\.json/);
+  const { task_id: taskId } = start.structuredContent;
+  const progress = await dispatched.promise;
+  try {
+    await progress({ sessionId: 'first-session', activity: '第一阶段', recentTools: ['Read'] });
+    const first = await until(async () => {
+      const [row] = await readManagedTasks(tasksFile);
+      assert.equal(row.session_id, 'first-session');
+      return row;
+    }, 1500);
+    await progress({ sessionId: 'first-session', activity: '第二阶段', recentTools: ['PowerShell: private input', 'Edit'], touchedFiles: ['file.mjs'] });
+    assert.equal((await readManagedTasks(tasksFile))[0].activity, '第一阶段');
+    await until(async () => {
+      const [row] = await readManagedTasks(tasksFile);
+      assert.equal(row.activity, '第二阶段');
+      assert.ok(row.updated_at >= first.updated_at);
+      assert.deepEqual(row.recent_tools, ['PowerShell', 'Edit']);
+      assert.deepEqual(row.touched_files, ['file.mjs']);
+    });
+  } finally {
+    finish.resolve({ code: 0, stdout: '{"result":"完成","session_id":"first-session"}' });
+    await worker.getTaskStatus({ taskId, waitMs: 2000 });
+  }
+});
+
+test(`${SPRINT} 任务历史上限保留全部活跃记录，步骤上限为 20`, async (t) => {
+  const dir = await testDirectory(t);
+  const tasksFile = path.join(dir, 'tasks.json');
+  await fs.writeFile(tasksFile, JSON.stringify({ tasks: Array.from({ length: 65 }, (_, i) => ({ task_id: `r${i}`, status: 'running' })) }));
+  await upsertManagedTask({ task_id: 'old', status: 'done' }, tasksFile, 1);
+  await upsertManagedTask({ task_id: 'new', status: 'done' }, tasksFile, 1);
+  const rows = await readManagedTasks(tasksFile);
+  assert.equal(rows.filter((row) => row.status === 'running').length, 65);
+  assert.ok(!rows.some((row) => row.task_id === 'old'));
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json'), maxTasks: 1 });
+  const start = () => store.startDispatch({ cwd: dir, toolName: 'claude_run', harness: 'claude-cli' });
+  const [first, second, third] = await Promise.all([start(), start(), start()]);
+  const tracker = createTodoProgressTracker();
+  tracker.applyOps([{ op: 'step_plan', labels: Array.from({ length: 22 }, (_, i) => `步骤 ${i}`) }]);
+  assert.equal(tracker.getProgress().todos.length, 20);
+  await store.updateDispatchProgress(first, { todos: Array.from({ length: 22 }, (_, i) => ({ text: `步骤 ${i}` })) });
+  const active = await store.getSnapshot({ cwd: dir });
+  assert.equal(active.tasks.length, 3);
+  assert.equal(active.members.find((row) => row.id === first.memberId).todos.length, 20);
+  await store.finishDispatch(second, { ok: true });
+  await store.finishDispatch(third, { ok: true });
+  assert.ok((await store.getSnapshot({ cwd: dir })).tasks.some((row) => row.id === first.taskId));
+});
+
+test(`${SPRINT} 取消分别统计抢先完成与未确认退出，空匹配明确回执`, async (t) => {
+  const dir = await testDirectory(t);
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const worker = createClaudeWorker({
+    sessionsFile: path.join(dir, 'sessions.json'),
+    runProcess: ({ prompt, registerCancel }) => new Promise((resolve) => {
+      registerCancel(() => resolve(prompt === 'race'
+        ? { code: 0, stdout: '{"result":"正常完成"}' }
+        : { cancelled: true, terminationConfirmed: false }));
+    }),
+  });
+  const handler = createMcpHandler({ swarmStore: store, claudeWorker: worker, coordinatorMonitor: null });
+  const start = (prompt) => callTool(handler, 'claude_run', { cwd: dir, prompt, async: true });
+  const cancel = (selector) => callTool(handler, 'magpie_swarm_state', { cwd: dir, action: 'cancel_task', ...selector });
+  const a = await start('race');
+  const b = await start('unconfirmed');
+  const raced = await cancel({ task_id: a.structuredContent.task_id });
+  assert.equal(raced.structuredContent.cancelResult.alreadyFinishedCount, 1);
+  assert.equal(raced.structuredContent.cancelResult.cancelledCount, 0);
+  assert.equal(raced.structuredContent.tasks.find((row) => row.id === a.structuredContent.board_task_id).state, 'done');
+  assert.equal(raced.structuredContent.tasks.find((row) => row.id === b.structuredContent.board_task_id).state, 'working');
+  const uncertain = await cancel({ task_id: b.structuredContent.board_task_id });
+  assert.equal(uncertain.structuredContent.cancelResult.unconfirmedCount, 1);
+  assert.equal(uncertain.structuredContent.cancelResult.cancelledCount, 0);
+  assert.match(uncertain.content[0].text, /未确认退出 1 个/);
+  await store.updatePlan({ cwd: dir, task: { id: 'manual', state: 'working' } });
+  const none = await cancel({ task_id: 'missing' });
+  assert.match(none.content[0].text, /没有匹配条件/);
+  assert.equal(none.structuredContent.cancelResult.boardPausedCount, 0);
+  assert.equal(none.structuredContent.tasks.find((row) => row.id === 'manual').state, 'working');
+  const manual = await cancel({ task_id: 'manual' });
+  assert.equal(manual.structuredContent.cancelResult.boardPausedCount, 1);
+  assert.match(manual.content[0].text, /已暂停 1/);
+});
+
+test(`${SPRINT} 启动前收到取消，释放存储锁后跳过创建子进程`, async (t) => {
+  const dir = await testDirectory(t);
+  const tasksFile = path.join(dir, 'tasks.json');
+  const locked = deferred();
+  const release = deferred();
+  const holder = withFileTransaction(tasksFile, async () => { locked.resolve(); await release.promise; });
+  await locked.promise;
+  let launches = 0;
+  const worker = createClaudeWorker({
+    sessionsFile: path.join(dir, 'sessions.json'), tasksFile,
+    runProcess: async () => { launches += 1; return { code: 0, stdout: '{"result":"unexpected"}' }; },
+  });
+  let started;
+  let pending;
+  try {
+    started = worker.startTask({ cwd: dir, prompt: 'start later', waitMs: 1000 });
+    // Validation awaits a directory stat. Subsequent task persistence is held by the fixture lock.
+    await delay(120);
+    pending = worker.cancelTasks({ all: true, cwd: dir });
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  assert.equal((await pending).cancelledCount, 1);
+  assert.equal((await started).paused, true);
+  assert.equal(launches, 0);
+});
+
+test(`${SPRINT} 哨兵把运行后消失的记录终结为 missing，超时无续等命令`, async (t) => {
+  const dir = await testDirectory(t);
+  const file = path.join(dir, 'task store.json');
+  const active = { task_id: 'still-running', status: 'running', owner_pid: process.pid };
+  const disappearing = { ...active, task_id: 'later-missing', activity: '在消失前已观察到的断点' };
+  await writeJsonAtomically(file, { tasks: [active, disappearing] });
+  const args = ['--store', file, '--interval', '100', '--missing-grace', '120'];
+  const waiting = runNode([DEFAULT_WAIT_TASKS_SCRIPT, disappearing.task_id, active.task_id, ...args, '--timeout', '3000']);
+  await delay(400);
+  await writeJsonAtomically(file, { tasks: [active] });
+  const result = await waiting;
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /later-missing \| 状态: missing/);
+  assert.match(result.stdout, /在消失前已观察到的断点/);
+  const command = result.stdout.split(/\r?\n/).find((line) => line.includes('wait-tasks.mjs'));
+  assert.match(command, /still-running.*--timeout.*--store/);
+  assert.doesNotMatch(command, /later-missing/);
+  const expired = await runNode([DEFAULT_WAIT_TASKS_SCRIPT, active.task_id, 'not-yet', '--store', file, '--timeout', '80']);
+  assert.equal(expired.code, 1);
+  assert.match(expired.stdout, /not-yet \| 状态: awaiting_record/);
+  assert.doesNotMatch(expired.stdout, /wait-tasks\.mjs|续等命令/);
+  const unknown = await runNode([DEFAULT_WAIT_TASKS_SCRIPT, '--unknwon']);
+  assert.equal(unknown.code, 2);
+  for (const flag of ['--all', '--any', '--missing-grace', '--store', '--help']) assert.ok(unknown.stderr.includes(flag));
+  assert.equal((await runNode([DEFAULT_WAIT_TASKS_SCRIPT, '--store', '--any'])).code, 2);
+  assert.equal((await runNode([DEFAULT_WAIT_TASKS_SCRIPT, '--help'])).code, 0);
+});
+
+test(`${SPRINT} 安装检查锚定实际网关，重装备份旧配置并保留裸命令`, async (t) => {
+  const dir = await testDirectory(t);
+  const target = path.join(dir, 'plugin');
+  const data = path.join(dir, process.platform === 'win32' ? 'data with space' : 'data with "quote" and \\');
+  const apiKey = 'fixture-install-key';
+  const gateway = await startMockGateway((req, res) => {
+    res.writeHead(req.headers['x-api-key'] === apiKey ? 200 : 401);
+    res.end('{"data":[]}');
+  });
+  t.after(gateway.close);
+  const args = ['--target', target, '--data-dir', data, '--base-url', gateway.baseUrl,
+    '--api-key', apiKey, '--protocol', 'anthropic', '--claude-bin', 'claude'];
+  const preview = await runNode([INSTALL_SCRIPT, ...args, '--dry-run']);
+  assert.equal(preview.code, 0);
+  await assert.rejects(fs.stat(target), { code: 'ENOENT' });
+  assert.equal(gateway.requests.length, 0);
+  const installed = await runNode([INSTALL_SCRIPT, ...args]);
+  assert.equal(installed.code, 0, installed.stderr);
+  assert.match(installed.stdout, /已就绪[\s\S]*Magpie \/v1\/models[\s\S]*待处理/);
+  assert.doesNotMatch(installed.stdout, new RegExp(apiKey));
+  assert.equal(gateway.requests[0].url, '/v1/models');
+  const cfgFile = path.join(target, 'mcp_config.json');
+  const cfg = JSON.parse(await fs.readFile(cfgFile, 'utf8')).mcpServers['magpie-bridge'].env;
+  assert.equal(cfg.CLAUDE_BIN, 'claude');
+  assert.equal(cfg.MAGPIE_API_KEY, apiKey);
+  assert.equal(cfg.MAGPIE_PROTOCOL, 'anthropic');
+  assert.equal(path.normalize(cfg.MAGPIE_SESSIONS_FILE), path.join(data, 'sessions.json'));
+  await fs.writeFile(cfgFile, '{"previous":true}');
+  const upgraded = await runNode([INSTALL_SCRIPT, ...args, '--skip-check']);
+  assert.equal(upgraded.code, 0, upgraded.stderr);
+  const backups = (await fs.readdir(dir)).filter((name) => name.startsWith('plugin.bak.'));
+  assert.equal(backups.length, 1);
+  assert.equal(await fs.readFile(path.join(dir, backups[0], 'mcp_config.json'), 'utf8'), '{"previous":true}');
+  const noBackup = await runNode([INSTALL_SCRIPT, ...args, '--skip-check', '--no-backup']);
+  assert.equal(noBackup.code, 0, noBackup.stderr);
+  assert.equal((await fs.readdir(dir)).filter((name) => name.startsWith('plugin.bak.')).length, 1);
+  for (const invalid of [['--protocol', '--dry-run'], ['--protocol', 'unsupported'], ['--cluade-bin', 'claude'], ['--data-dir']]) {
+    const failure = await runNode([INSTALL_SCRIPT, ...args, ...invalid]);
+    assert.equal(failure.code, 1);
+    assert.match(failure.stderr, /用法[\s\S]*--skip-check/);
+    assert.doesNotMatch(failure.stderr, new RegExp(apiKey));
+  }
+  assert.equal((await runNode([INSTALL_SCRIPT, '--help'])).code, 0);
+});
+
+test(`${SPRINT} 本机认证仅经子进程环境传递，外部密钥与 Magpie 隔离`, async (t) => {
+  const dir = await testDirectory(t);
+  const key = 'fixture-magpie-key';
+  const externalKey = 'fixture-external-key';
+  const env = { MAGPIE_API_KEY: key, ANTHROPIC_API_KEY: externalKey, ANTHROPIC_AUTH_TOKEN: 'fixture-external-token' };
+  let invocation;
+  const worker = createClaudeWorker({
+    sessionsFile: path.join(dir, 'sessions.json'), getEnv: () => env,
+    runProcess: async (options) => {
+      invocation = options;
+      return { code: 0, stdout: JSON.stringify({ type: 'result', result: `${key} ${externalKey}`, session_id: 'auth-session' }) };
+    },
+  });
+  const result = await worker.run({ cwd: dir, prompt: 'auth fixture' });
+  assert.equal(invocation.env.ANTHROPIC_AUTH_TOKEN, key);
+  assert.equal(invocation.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(invocation.env.MAGPIE_API_KEY, undefined);
+  assert.doesNotMatch(JSON.stringify(invocation.args), /--settings|fixture-(magpie|external)/);
+  assert.equal(result.resultText, '[REDACTED] [REDACTED]');
+  assert.equal((await readManagedSessions(worker.sessionsFile))[0].last_result_text, '[REDACTED] [REDACTED]');
+  assert.equal(buildClaudeChildEnv({ ANTHROPIC_API_KEY: externalKey }).env.ANTHROPIC_AUTH_TOKEN, 'magpie-local');
+  const explicit = buildClaudeChildEnv({ ANTHROPIC_BASE_URL: 'https://api.example.test', ANTHROPIC_API_KEY: externalKey });
+  assert.equal(explicit.env.ANTHROPIC_API_KEY, externalKey);
+  assert.equal(explicit.env.ANTHROPIC_AUTH_TOKEN, undefined);
+});
+
+test(`${SPRINT} 三种工具的成功结果与看板先脱敏再裁剪，MCP 版本来自包`, async (t) => {
+  const dir = await testDirectory(t);
+  const key = 'fixture-secret-that-crosses-the-cutoff';
+  const responseText = `${'r'.repeat(153)}${key} final`;
+  const prompt = `${'p'.repeat(43)}${key} tail`;
+  const file = path.join(dir, 'input.txt');
+  await fs.writeFile(file, 'review fixture');
+  const stateFile = path.join(dir, 'board.json');
+  const store = createSwarmStore({ stateFile });
+  const handler = createMcpHandler({
+    swarmStore: store, coordinatorMonitor: null,
+    client: { apiKey: key, ask: async () => ({ content: responseText }) },
+    claudeWorker: { run: async () => ({ text: responseText, cwd: dir, summary: responseText }) },
+  });
+  for (const [name, args] of [
+    ['magpie_ask', { model: 'fixture', prompt }],
+    ['magpie_review_files', { model: 'fixture', file_paths: [file], focus: prompt }],
+    ['claude_run', { prompt }],
+  ]) {
+    const response = await callTool(handler, name, { cwd: dir, ...args });
+    assert.equal(response.isError, undefined, response.content[0].text);
+    assert.match(response.content[0].text, /\[REDACTED\] final/);
+  }
+  const raw = await fs.readFile(stateFile, 'utf8');
+  assert.doesNotMatch(raw, /fixture-secret|fixtures?-|p{43}fixt/);
+  const snapshot = await store.getSnapshot({ cwd: dir });
+  assert.ok(snapshot.tasks.every((row) => /\[REDACTED\]/.test(row.summary)));
+  const init = await handler.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(init.result.serverInfo.version, pkg.version);
+  assert.equal(pkg.version, '2.0.1');
+});
+
+test(`${SPRINT} 网关拒绝超限声明与逐块超限的响应体`, async (t) => {
+  const limit = 32 * 1024 * 1024;
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  let requests = 0;
+  const gateway = await startMockGateway(async (_, res) => {
+    if (++requests === 1) {
+      res.writeHead(200, { 'Content-Length': limit + 1 });
+      res.flushHeaders();
+      return;
+    }
+    res.writeHead(500);
+    await pipeline(Readable.from(Array(33).fill(chunk)), res).catch((err) => {
+      if (!res.destroyed) throw err;
+    });
+  });
+  t.after(gateway.close);
+  const client = new MagpieClient({ baseUrl: gateway.baseUrl, timeoutMs: 3000 });
+  await assert.rejects(client.listModels(), /32 MiB 上限/);
+  await assert.rejects(client.listModels(), /32 MiB 上限/);
+});
+
+async function mockCli(t, source) {
+  const dir = await testDirectory(t);
+  const script = path.join(dir, 'cli.mjs');
+  await fs.writeFile(script, source);
+  const cmd = path.join(dir, process.platform === 'win32' ? 'mock.cmd' : 'mock.sh');
+  if (process.platform === 'win32') await fs.writeFile(cmd, `@echo off\r\n"${process.execPath}" "${script}"\r\n`);
+  else await fs.writeFile(cmd, `#!/bin/sh\nexec "${process.execPath}" "${script}"\n`, { mode: 0o755 });
+  return { dir, cmd, worker: createClaudeWorker({ sessionsFile: path.join(dir, 'sessions.json'), getEnv: () => ({ ...process.env, CLAUDE_BIN: cmd }) }) };
+}
+
+test(`${SPRINT} 长流保留末尾结果，跨块中文解码且缺 result 时明确失败`, async (t) => {
+  const { dir, worker } = await mockCli(t, `
+    import fs from 'node:fs';
+    import { setTimeout as sleep } from 'node:timers/promises';
+    import { once } from 'node:events';
+    const prompt = fs.readFileSync(0, 'utf8');
+    const write = async (chunk) => { if (!process.stdout.write(chunk)) await once(process.stdout, 'drain'); };
+    const text = JSON.stringify({ type: 'assistant', session_id: 'stream-session', message: { content: [{ type: 'text', text: '[步骤 1/2] 正在处理中文' }] } });
+    const line = Buffer.from(text + '\\n');
+    const offset = line.indexOf(Buffer.from('中')) + 1;
+    await write(line.subarray(0, offset));
+    await sleep(70);
+    await write(line.subarray(offset));
+    if (prompt === 'missing') process.exit(0);
+    const block = 'x'.repeat(1024 * 1024);
+    for (let i = 0; i < 11; i++) await write(block);
+    await write('\\n' + JSON.stringify({ type: 'result', result: '最终答案' }) + '\\n');
+  `);
+  const seen = [];
+  const result = await worker.run({ cwd: dir, prompt: 'long', onProgress: (progress) => seen.push(progress) });
+  assert.equal(result.resultText, '最终答案');
+  assert.equal(result.sessionId, 'stream-session');
+  assert.ok(seen.some((progress) => progress.activity === '正在处理中文'));
+  await assert.rejects(worker.run({ cwd: dir, prompt: 'missing' }), /缺少最终 result/);
+});
+
+test(`${SPRINT} 暂停真实进程树，确认派生进程退出后返回 paused`, async (t) => {
+  const { dir, worker } = await mockCli(t, `
+    import fs from 'node:fs';
+    import { spawn } from 'node:child_process';
+    const leaf = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync('leaf.pid', String(leaf.pid));
+    process.on('SIGTERM', () => { if (leaf.exitCode !== null || leaf.signalCode !== null) process.exit(0); });
+    leaf.on('exit', () => process.exit(0));
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'tree-session' }));
+    setInterval(() => {}, 1000);
+  `);
+  const start = await worker.startTask({ cwd: dir, prompt: 'tree', waitMs: 0 });
+  const leafPid = await until(async () => {
+    const pid = Number(await fs.readFile(path.join(dir, 'leaf.pid'), 'utf8'));
+    assert.ok(isPidAlive(pid));
+    return pid;
+  });
+  t.after(() => {
+    if (isPidAlive(leafPid)) process.kill(leafPid, 'SIGKILL');
+  });
+  const result = await worker.cancelTasks({ taskId: start.taskId });
+  assert.equal(result.cancelledCount, 1, result.text);
+  assert.equal(result.unconfirmedCount, 0);
+  assert.equal(result.tasks[0].status, 'paused');
+  await until(() => assert.equal(isPidAlive(leafPid), false));
+});
+
+test(`${SPRINT} 复验：Windows 原子替换重试 EPERM、EACCES 和 EBUSY`, async (t) => {
+  const dir = await testDirectory(t);
+  const target = path.join(dir, 'state.json');
+  await writeJsonAtomically(target, { before: true });
+  const rename = fs.rename;
+  const errors = ['EPERM', 'EACCES', 'EBUSY'];
+  let attempts = 0;
+  t.mock.method(fs, 'rename', async (source, destination) => {
+    if (destination !== target) return rename(source, destination);
+    const code = errors[attempts++];
+    if (code) throw Object.assign(new Error('fixture sharing violation'), { code });
+    return rename(source, destination);
+  });
+  if (process.platform === 'win32') {
+    await writeJsonAtomically(target, { after: true });
+    assert.equal(attempts, 4);
+    assert.deepEqual(JSON.parse(await fs.readFile(target, 'utf8')), { after: true });
+  } else {
+    await assert.rejects(writeJsonAtomically(target, { after: true }), { code: 'EPERM' });
+    assert.equal(attempts, 1);
+    assert.deepEqual(JSON.parse(await fs.readFile(target, 'utf8')), { before: true });
+  }
+});
+
+test(`${SPRINT} 复验：节流窗口重试失败断点，终态写入失败后保留真实结果`, async (t) => {
+  const dir = await testDirectory(t);
+  const tasksFile = path.join(dir, 'tasks.json');
+  const started = deferred();
+  const finish = deferred();
+  const writeFile = fs.writeFile;
+  let progressFailures = 0;
+  let finalFailures = 0;
+  t.mock.method(fs, 'writeFile', async (file, value, options) => {
+    if (String(file).startsWith(tasksFile + '.') && typeof value === 'string' && value.includes('"tasks"')) {
+      const [record] = JSON.parse(value).tasks;
+      if (record.status === 'running' && record.activity === '新断点' && progressFailures++ === 0) {
+        throw Object.assign(new Error('temporary progress write failure'), { code: 'EIO' });
+      }
+      if (record.status === 'done' && finalFailures++ === 0) {
+        throw Object.assign(new Error('temporary final write failure'), { code: 'EIO' });
+      }
+    }
+    return writeFile(file, value, options);
+  });
+  const worker = createClaudeWorker({ tasksFile, sessionsFile: path.join(dir, 'sessions.json'),
+    runProcess: ({ onProgress }) => { started.resolve(onProgress); return finish.promise; },
+  });
+  const { taskId } = await worker.startTask({ cwd: dir, prompt: 'fixture', waitMs: 0 });
+  (await started.promise)({ sessionId: 'fixture-session', activity: '新断点' });
+  try {
+    await until(async () => {
+      const [record] = await readManagedTasks(tasksFile);
+      assert.equal(record.activity, '新断点');
+      assert.equal(record.session_id, 'fixture-session');
+      assert.equal(progressFailures, 2);
+    }, 6500);
+  } finally {
+    finish.resolve({ code: 0, stdout: '{"result":"完成"}' });
+    await worker.getTaskStatus({ taskId, waitMs: 2500 });
+  }
+  const [record] = await readManagedTasks(tasksFile);
+  assert.equal(finalFailures, 2);
+  assert.equal(record.status, 'done');
+  assert.equal(record.result_text, '完成');
+  assert.equal(record.checkpoint.activity, '新断点');
+});
+
+test(`${SPRINT} 复验：未知分仓读取隔离，暂停卡使用任务自己的续跑字段`, async (t) => {
+  const dir = await testDirectory(t);
+  const cwd = path.join(dir, 'active');
+  const unknown = path.join(dir, 'unknown');
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  await store.updatePlan({ cwd, active: true });
+  const dispatch = (sessionId) => store.startDispatch({ cwd, sessionId, toolName: 'claude_run', harness: 'claude-cli', roleName: '同一角色' });
+  const earlier = await dispatch('earlier');
+  const paused = await dispatch('original');
+  const taskCwd = path.join(cwd, 'worker');
+  await store.updateDispatchProgress(paused, { sessionId: 'latest-on-task', cwd: taskCwd });
+  await store.finishDispatch(paused, { ok: true, paused: true });
+  await store.finishDispatch(earlier, { ok: true, sessionId: 'earlier-completed', cwd });
+  const active = await store.getSnapshot();
+  const task = active.tasks.find((row) => row.id === paused.taskId);
+  assert.equal(active.members.find((row) => row.id === paused.memberId).sessionId, 'earlier-completed');
+  assert.deepEqual([task.state, task.sessionId, task.cwd], ['paused', 'latest-on-task', taskCwd]);
+  assert.equal(active.tasks.find((row) => row.id === earlier.taskId).sessionId, 'earlier-completed');
+  const empty = await store.getSnapshot({ cwd: unknown });
+  assert.equal(empty.currentProject.cwd, unknown);
+  assert.deepEqual(empty.tasks, []);
+  assert.deepEqual(empty.activations, []);
+  assert.deepEqual(empty.projects.map((project) => project.cwd), [unknown]);
+  await assert.rejects(store.getSnapshot({ projectKey: 'unknown-project-key' }), /分仓不存在/);
+  assert.deepEqual(await store.getSnapshot(), active);
+});
+
+test(`${SPRINT} 复验：计划和主控焦点先脱敏，手工暂停写入结束时间`, async (t) => {
+  const dir = await testDirectory(t);
+  const key = 'fixture-secret-visible-across-cutoff';
+  const stateFile = path.join(dir, 'board.json');
+  const store = createSwarmStore({ stateFile });
+  const focus = `${'x'.repeat(48)}${key}`;
+  const handler = createMcpHandler({
+    client: { apiKey: key }, swarmStore: store,
+    coordinatorMonitor: { probeCoordinatorState: ({ redact }) => analyzeTranscriptEvents([{
+      type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'update_focus', args: { focus } }],
+    }], { fileMtimeMs: Date.now(), redact }) },
+  });
+  const plan1 = await callTool(handler, 'magpie_swarm_plan', {
+    cwd: dir, active: true, activation_note: key, goal: { title: key, line: key },
+    task: { id: 'card', title: key, summary: key, state: 'working' },
+  });
+  assert.equal(plan1.isError, undefined);
+  const paused = await callTool(handler, 'magpie_swarm_plan', {
+    cwd: dir, task: { id: 'card', state: 'paused', sessionId: 'manual-session' },
+  });
+  const task = paused.structuredContent.tasks.find((row) => row.id === 'card');
+  assert.equal(task.state, 'paused');
+  assert.ok(Number.isFinite(Date.parse(task.finishedAt)));
+  assert.equal(task.sessionId, 'manual-session');
+  assert.equal(task.cwd, dir);
+  const raw = await fs.readFile(stateFile, 'utf8');
+  assert.ok(!raw.includes(key));
+  assert.match(JSON.stringify(plan1.structuredContent), /\[REDACTED\]/);
+  assert.equal(plan1.structuredContent.members[0].activity, `${'x'.repeat(48)}[REDA...`);
+  const list = await handler.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const tool = list.result.tools.find((entry) => entry.name === 'magpie_swarm_plan');
+  assert.ok(tool.inputSchema.properties.task.properties.state.enum.includes('paused'));
+});
+
+test(`${SPRINT} 复验：Windows 大小写凭据变体全部隔离和脱敏`, () => {
+  const base = { Magpie_Api_Key: 'local-key', Anthropic_Api_Key: 'external-key', anthropic_auth_token: 'external-token', ANTHROPIC_AUTH_TOKEN: 'duplicate-token' };
+  const routed = buildClaudeChildEnv(base);
+  assert.deepEqual(Object.keys(routed.env).sort(), ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']);
+  assert.equal(routed.env.ANTHROPIC_AUTH_TOKEN, 'local-key');
+  assert.deepEqual(new Set(routed.secrets), new Set(Object.values(base)));
+  const explicit = buildClaudeChildEnv({ ...base, ANTHROPIC_BASE_URL: 'https://api.example.test' });
+  assert.equal(explicit.env.ANTHROPIC_AUTH_TOKEN, 'duplicate-token');
+  assert.equal(explicit.env.ANTHROPIC_API_KEY, 'external-key');
+  assert.ok(!Object.hasOwn(explicit.env, 'Anthropic_Api_Key'));
+});
+
+test(`${SPRINT} 复验：未确认的暂停保留句柄并允许重试，确认后才附续跑说明`, async (t) => {
+  const dir = await testDirectory(t);
+  const tasksFile = path.join(dir, 'tasks.json');
+  const checkpoint = { sessionId: 'retry-session', activity: '正在核对改动' };
+  const worker = createClaudeWorker({
+    tasksFile, sessionsFile: path.join(dir, 'sessions.json'),
+    runProcess: ({ registerCancel }) => new Promise((resolve) => {
+      registerCancel(() => resolve({ cancelled: true, terminationConfirmed: false, checkpoint }), process.pid, () => true);
+    }),
+  });
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const handler = createMcpHandler({ swarmStore: store, claudeWorker: worker, coordinatorMonitor: null });
+  const started = await callTool(handler, 'claude_run', { cwd: dir, prompt: 'fixture', async: true });
+  const taskId = started.structuredContent.task_id;
+  const boardTaskId = started.structuredContent.board_task_id;
+  const cancel = () => callTool(handler, 'magpie_swarm_state', { cwd: dir, action: 'cancel_task', task_id: boardTaskId });
+  const first = await cancel();
+  assert.equal(first.structuredContent.cancelResult.unconfirmedCount, 1);
+  assert.equal(first.structuredContent.tasks[0].state, 'working');
+  assert.doesNotMatch(first.content[0].text, /claude_resume/);
+  const [saved] = await readManagedTasks(tasksFile);
+  assert.equal(saved.status, 'unconfirmed');
+  assert.equal(saved.child_pid, process.pid);
+  assert.equal(saved.finished_at, undefined);
+  const status = await worker.getTaskStatus({ taskId });
+  assert.match(status.text, /暂未确认/);
+  assert.doesNotMatch(status.text, /claude_resume/);
+  const second = await cancel();
+  assert.equal(second.structuredContent.cancelResult.cancelledCount, 1);
+  assert.equal(second.structuredContent.cancelResult.unconfirmedCount, 0);
+  const [card] = second.structuredContent.tasks;
+  assert.deepEqual([card.state, card.sessionId, card.cwd], ['paused', 'retry-session', dir]);
+  assert.match(second.content[0].text, /claude_resume/);
+  assert.equal((await readManagedTasks(tasksFile))[0].status, 'paused');
+
+  const orphan = { task_id: 'orphaned-tree', status: 'running', owner_pid: 2 ** 31 - 4,
+    child_pid: process.pid, session_id: 'orphan-session' };
+  await upsertManagedTask(orphan, tasksFile);
+  const diskStatus = await worker.getTaskStatus({ taskId: orphan.task_id });
+  assert.equal(diskStatus.record.status, 'unconfirmed');
+  assert.doesNotMatch(diskStatus.text, /claude_resume/);
+  const sentinel = await runNode([DEFAULT_WAIT_TASKS_SCRIPT, orphan.task_id, '--store', tasksFile, '--timeout', '500']);
+  assert.equal(sentinel.code, 0);
+  assert.match(sentinel.stdout, /orphaned-tree \| 状态: unconfirmed/);
+  assert.match(sentinel.stdout, /确认原进程树已退出后/);
+});
+
+test(`${SPRINT} 跨重启拦截未确认的同会话续跑，子进程退出后持久化收敛并放行`, async (t) => {
+  const dir = await testDirectory(t);
+  const tasksFile = path.join(dir, 'tasks.json');
+  const orphan = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const exited = once(orphan, 'close');
+  t.after(() => { orphan.stdin.end(); return exited; });
+  const ownerPid = 2 ** 31 - 4;
+  assert.equal(isPidAlive(ownerPid), false);
+  assert.ok(isPidAlive(orphan.pid));
+  const fixture = { status: 'unconfirmed', owner_pid: ownerPid, child_pid: orphan.pid, termination_unconfirmed: true, cwd: dir };
+  await writeJsonAtomically(tasksFile, { tasks: [
+    { ...fixture, task_id: 'resume-old', session_id: 'resume-session' },
+    { ...fixture, task_id: 'status-old', session_id: 'status-session' },
+    { ...fixture, task_id: 'cancel-old', session_id: 'cancel-session' },
+    { ...fixture, task_id: 'unknown-child', session_id: 'unknown-session', child_pid: undefined },
+  ] });
+  let launches = 0;
+  const worker = createClaudeWorker({ tasksFile, sessionsFile: path.join(dir, 'sessions.json'),
+    runProcess: async () => { launches += 1; return { code: 0, stdout: '{"result":"续跑成功"}' }; },
+  });
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const handler = createMcpHandler({ swarmStore: store, claudeWorker: worker, coordinatorMonitor: null, logError: () => {} });
+  const resume = (sessionId) => callTool(handler, 'claude_resume', { cwd: dir, session_id: sessionId, prompt: '继续' });
+  const blocked = await resume('resume-session');
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /无法续跑.*resume-old.*尚未确认子进程退出/);
+  assert.equal(launches, 0);
+  assert.equal((await worker.getTaskStatus({ taskId: 'status-old' })).record.status, 'unconfirmed');
+  assert.equal((await worker.cancelTasks({ taskId: 'cancel-old' })).unconfirmedCount, 1);
+
+  orphan.stdin.end();
+  await exited;
+  assert.equal(isPidAlive(orphan.pid), false);
+  assert.equal((await worker.getTaskStatus({ taskId: 'status-old' })).record.status, 'interrupted');
+  const cancelled = await worker.cancelTasks({ taskId: 'cancel-old' });
+  assert.equal(cancelled.unconfirmedCount, 0);
+  assert.equal(cancelled.alreadyFinishedCount, 1);
+  const resumed = await resume('resume-session');
+  assert.equal(resumed.isError, undefined, resumed.content[0].text);
+  assert.match(resumed.content[0].text, /续跑成功/);
+  assert.equal((await resume('unknown-session')).isError, true);
+  assert.equal(launches, 1);
+  const saved = await readManagedTasks(tasksFile);
+  assert.equal(saved.find((record) => record.task_id === 'unknown-child').status, 'unconfirmed');
+  for (const id of ['resume-old', 'status-old', 'cancel-old']) {
+    const record = saved.find((item) => item.task_id === id);
+    assert.equal(record.status, 'interrupted');
+    assert.equal(record.termination_unconfirmed, undefined);
+  }
+});
+
+test(`${SPRINT} 复验：真实 stdio 退出清理进程树，隔离注入的流`, { timeout: 25_000 }, async (t) => {
+  const { dir, cmd } = await mockCli(t, `
+    import fs from 'node:fs';
+    import { spawn } from 'node:child_process';
+    const leaf = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync('leaf.pid', String(leaf.pid));
+    process.on('SIGTERM', () => { if (leaf.exitCode !== null || leaf.signalCode !== null) process.exit(0); });
+    leaf.on('exit', () => process.exit(0));
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'closed-session' }));
+    setInterval(() => {}, 1000);
+  `);
+  for (const [trigger, expectedCode] of [['eof', 0], ['SIGINT', 130], ['SIGTERM', 143]]) {
+    const workDir = path.join(dir, trigger);
+    await fs.mkdir(workDir);
+    const tasksFile = path.join(workDir, 'tasks.json');
+    const serverModule = new URL('../src/server.mjs', import.meta.url).href;
+    // Windows does not deliver POSIX signals through ChildProcess.kill().
+    // IPC triggers the real registered handler there without terminating the process first.
+    const ipcSignal = trigger !== 'eof' && process.platform === 'win32';
+    const args = ipcSignal ? ['--input-type=module', '-e', `
+      import { startStdioServer } from ${JSON.stringify(serverModule)};
+      startStdioServer();
+      process.once('message', (signal) => process.emit(signal));
+    `] : [SERVER_ENTRY];
+    const server = spawn(process.execPath, args, {
+      env: { ...process.env, CLAUDE_BIN: cmd, MAGPIE_TASKS_FILE: tasksFile,
+        MAGPIE_SWARM_STATE_FILE: path.join(workDir, 'board.json'), MAGPIE_SESSIONS_FILE: path.join(workDir, 'sessions.json'),
+        MAGPIE_ANTIGRAVITY_BRAIN_DIR: path.join(workDir, 'brain') },
+      stdio: ['pipe', 'ignore', 'pipe', ...(ipcSignal ? ['ipc'] : [])],
+    });
+    const exited = once(server, 'close');
+    let stderr = '';
+    server.stderr.on('data', (data) => { stderr += data; });
+    let leafPid;
+    try {
+      server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'claude_run', arguments: { cwd: workDir, prompt: 'shutdown fixture', async: true } } })}\n`);
+      leafPid = await until(async () => {
+        const [record] = await readManagedTasks(tasksFile);
+        assert.equal(record?.session_id, 'closed-session');
+        assert.ok(isPidAlive(record.child_pid));
+        return Number(await fs.readFile(path.join(workDir, 'leaf.pid'), 'utf8'));
+      }, 8000);
+      assert.ok(isPidAlive(leafPid));
+      if (trigger === 'eof') server.stdin.end();
+      else if (ipcSignal) server.send(trigger);
+      else server.kill(trigger);
+      const [code] = await exited;
+      assert.equal(code, expectedCode, stderr);
+      await until(() => assert.equal(isPidAlive(leafPid), false));
+      const [saved] = await readManagedTasks(tasksFile);
+      assert.equal(saved.status, 'paused');
+      assert.equal(saved.session_id, 'closed-session');
+    } finally {
+      if (server.exitCode === null && server.signalCode === null) server.stdin.end();
+      await exited;
+      if (isPidAlive(leafPid)) process.kill(leafPid, 'SIGKILL');
+    }
+  }
+
+  const stdin = new PassThrough();
+  let shutdowns = 0;
+  startStdioServer({ stdin, stdout: new PassThrough(), stderr: new PassThrough(),
+    swarmStore: { reconcileStaleWorking: async () => {} }, claudeWorker: { shutdown: () => { shutdowns += 1; } } });
+  const ended = once(stdin, 'end');
+  stdin.end();
+  await ended;
+  assert.equal(shutdowns, 0);
 });

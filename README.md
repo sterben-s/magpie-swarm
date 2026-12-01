@@ -1,4 +1,4 @@
-# Magpie Swarm (`magpie-bridge` v2.0.0)
+# Magpie Swarm (`magpie-bridge` v2.0.1)
 
 > Author: **sterben** · License: **MIT**
 
@@ -25,7 +25,7 @@
   - 单文件完全自包含 HTML（`dist/swarm-app.html`，零外链，满足 `default-src 'none'` CSP）；
   - **概览**：总目标、实时任务进度环、可整体收起/展开的工作线程卡片与团队快览；
   - **看板**：支持发送者/接收者/关键词过滤与长文折叠展开的实时消息流；
-  - **成员**：点击任意小狗**原地展开完整工作步骤清单**（支持 `[步骤计划]` 预先展示未执行步骤），支持单成员/全队一键**暂停**；
+  - **成员**：点击任意小狗**原地展开工作步骤清单（最多 20 步）**（支持 `[步骤计划]` 预先展示未执行步骤），支持单成员/全队一键**暂停**；
   - **关系图（小狗乐园 + 提及视图）**：1:1 复刻原生 Swarm `hiveCells` 分格与唯一落位机制、中心「**汪汪队办公室**」专属项目总控名、柔和外环选中态与合并轻盈连线、支持历史时间轴回放。
 - **事件驱动零 Token 真休眠 + 谁先完谁唤醒**：
   - `claude_run` / `claude_resume` 默认平滑转后台防客户端 3 分钟 MCP 硬超时断线；
@@ -59,26 +59,49 @@ cd magpie-swarm
 node scripts/install-plugin.mjs
 ```
 
-常用安装选项：
+安装后会检查 Node、面板文件、Magpie `/v1/models` 和 Claude CLI，并分别列出「已就绪」与「待处理」。覆盖旧安装前，安装器会把原配置备份到同级 `magpie-bridge.bak.<timestamp>` 目录。
 
 ```bash
-# 自定义 Magpie 网关地址
-node scripts/install-plugin.mjs --base-url http://127.0.0.1:3425
-
-# 可选：为无头 Claude CLI 启用默认放行模式（仅在你信任当前工作区时开启）
-node scripts/install-plugin.mjs --permission-mode bypassPermissions
-
-# 预览将要写入的文件而不实际落盘
+node scripts/install-plugin.mjs --help
 node scripts/install-plugin.mjs --dry-run
+node scripts/install-plugin.mjs --check --base-url http://127.0.0.1:3425 --claude-bin claude
 ```
+
+| 选项 | 用途 |
+| --- | --- |
+| `--base-url <url>` / `--protocol openai\|anthropic` | 选择网关地址与 HTTP 协议 |
+| `--api-key <key>` | 为网关写入认证密钥，也可通过 `MAGPIE_API_KEY` 环境变量提供，以免密钥进入 Shell 历史。配置与备份含密钥时请妥善保管 |
+| `--claude-bin <path\|command>` | 指定 CLI 路径或 PATH 命令，例如 `claude` |
+| `--target <dir>` / `--data-dir <dir>` | 指定插件或运行数据目录 |
+| `--check` / `--skip-check` | 单独运行自检或安装后跳过自检。自检可传与安装时相同的网关和 CLI 选项 |
+| `--no-backup` | 跳过旧配置备份 |
+
+高级权限选项 `--permission-mode bypassPermissions` 会跳过 CLI 工具审批。仅在明确接受此权限且信任当前工作区时启用。
+
+| 自检现象 | 处理方式 |
+| --- | --- |
+| `ECONNREFUSED` 或连接被拒绝 | 启动 Magpie，检查 `--base-url`，再运行 `node scripts/install-plugin.mjs --check` |
+| `HTTP 401/403` | 在环境变量 `MAGPIE_API_KEY` 中提供网关密钥，使用相同参数重跑自检 |
+| Claude CLI 未找到 | 安装 Claude Code，运行 `claude --version` 验证，必要时指定 `--claude-bin` |
+| 面板文件缺失或面板空白 | 在仓库执行 `npm install --prefix ui` 和 `npm run build:ui`，重启宿主，再输入 `/magpie` |
 
 ### 启动使用
 
 1. 重启 **Google Antigravity** 加载 `magpie-bridge` 插件；
-2. 在任意项目会话中输入 **`/magpie`** 即可开启协同模式并打开右侧 **Magpie Swarm** 像素小狗面板；
+2. 在项目会话输入 **`/magpie`**。看到右侧 **「汪汪队办公室」** 即表示激活与打开面板成功；
 3. 输入 **`/magpie off`** 可随时关闭当前项目协同模式。
 
 ---
+
+## 日常工作流
+
+**同步派工**。轻任务可直接用默认等待时间调用 `claude_run`，例如 `claude_run({ cwd, model, role_name: "文档检查", prompt: "检查 README 中的安装步骤并简要汇报" })`。
+
+**多路异步**。为独立角色发起多次 `claude_run({ cwd, model, role_name, prompt, async: true })`。把各回执中的 `task_id` 放进同一条哨兵命令，沿用回执中实际的脚本和 `--store` 路径。例如 `node scripts/wait-tasks.mjs ctask_a ctask_b --store /path/to/.claude-tasks.json`。通过宿主后台命令启动后结束本轮。唤醒时用 `claude_task_status({ task_id, wait_ms: 0 })` 取结果，再按哨兵给出的剩余任务与预算续等。
+
+**暂停续跑**。在面板点击「暂停」，或调用 `claude_task_status({ action: "cancel", task_id })`。确认状态为 `paused` 后，查询 `session_id`、最后阶段和改动文件，再调用 `claude_resume({ session_id, cwd, role_name, prompt: "从断点继续剩余工作" })`。暂未确认进程退出时先查询任务状态。没有会话 ID 时，可依据已有改动重新派工。
+
+**长文交接**。先将 `.magpie-handoff/` 加入目标项目的 `.gitignore`。上游把设计稿、接口契约或评审详文写到 `.magpie-handoff/<主题>.md`，向总控交付几行结论和路径。下游直接按路径读取。
 
 ## 目录结构
 
@@ -139,7 +162,11 @@ magpie-swarm/
 | `CLAUDE_BIN` | 自动探测 | 可选显式指定 Claude Code CLI 路径 |
 | `CLAUDE_DEFAULT_PERMISSION_MODE` | 空 | 可选无头默认权限模式（如 `acceptEdits` / `bypassPermissions`） |
 | `MAGPIE_SWARM_STATE_FILE` | `../.swarm-state.json` | 可选覆写 Swarm 状态落盘路径 |
-| `MAGPIE_SESSIONS_FILE` | `../.sessions.json` | 可选覆写托管会话索引路径（同目录自动落盘 `.claude-tasks.json`） |
+| `MAGPIE_SESSIONS_FILE` | 仓库根目录 `.sessions.json` | 托管会话索引路径 |
+| `MAGPIE_TASKS_FILE` | 会话索引同目录的 `.claude-tasks.json` | 自定义后台任务库，异步回执会附带对应的 `--store` |
+| `MAGPIE_SWARM_APP_HTML` | 仓库 `dist/swarm-app.html` | 覆盖 MCP 面板 HTML 路径 |
+| `MAGPIE_ANTIGRAVITY_BRAIN_DIR` | 用户目录 `.gemini/antigravity/brain` | 覆盖总控状态监测的对话日志目录 |
+| `ANTHROPIC_BASE_URL` | 跟随 `MAGPIE_BASE_URL` | 显式配置为其他地址时，Claude CLI 使用该地址与对应 Anthropic 环境凭据。Magpie 路由使用 `MAGPIE_API_KEY`，本地免鉴权时使用占位令牌 |
 
 ---
 

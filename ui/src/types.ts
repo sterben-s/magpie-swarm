@@ -40,6 +40,8 @@ export interface SwarmTask {
   model: string;
   harness: string;
   state: string;
+  sessionId?: string;
+  cwd?: string;
   startedAt: string;
   finishedAt?: string;
   durationMs?: number;
@@ -113,31 +115,36 @@ export interface SwarmSnapshot {
 
 export type TabId = 'overview' | 'board' | 'roster' | 'graph';
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function asString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value : value == null ? fallback : String(value);
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return fallback;
 }
 
 function asNumber(value: unknown, fallback = 0): number {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
+  return asOptionalNumber(value) ?? fallback;
 }
 
 function asOptionalNumber(value: unknown): number | undefined {
-  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined;
   const n = Number(value);
-  return Number.isFinite(n) ? n : undefined;
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
 /**
  * 规范化后端或示例传入的 Swarm 状态快照，确保所有字段与数组安全可用。
  */
 export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
-  const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const rawGoal = data.goal && typeof data.goal === 'object' ? (data.goal as Record<string, unknown>) : {};
+  const data = isRecord(raw) ? raw : {};
+  const rawGoal = isRecord(data.goal) ? data.goal : {};
 
   const threads: SwarmThread[] = Array.isArray(data.threads)
     ? data.threads
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item, idx) => ({
           id: asString(item.id, `thread-${idx + 1}`),
           title: asString(item.title, '未命名线程'),
@@ -148,7 +155,7 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
 
   const members: SwarmMember[] = Array.isArray(data.members)
     ? data.members
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item, idx) => ({
           id: asString(item.id, `member-${idx + 1}`),
           name: asString(item.name, asString(item.id, '未命名成员')),
@@ -163,12 +170,13 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
           stepTotal: asOptionalNumber(item.stepTotal),
           todos: Array.isArray(item.todos)
             ? item.todos
-                .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+                .filter(isRecord)
                 .map((t) => ({
                   text: asString(t.text, ''),
                   status: asString(t.status, 'pending'),
                 }))
                 .filter((t) => t.text)
+                .slice(0, 20)
             : undefined,
           activity: typeof item.activity === 'string' && item.activity ? item.activity : undefined,
           archived: item.archived === true ? true : undefined,
@@ -178,7 +186,7 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
 
   const tasks: SwarmTask[] = Array.isArray(data.tasks)
     ? data.tasks
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item, idx) => ({
           id: asString(item.id, `task-${idx + 1}`),
           title: asString(item.title, '未命名任务'),
@@ -186,6 +194,8 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
           model: asString(item.model, ''),
           harness: asString(item.harness, ''),
           state: asString(item.state, 'pending'),
+          sessionId: typeof item.sessionId === 'string' ? item.sessionId.trim() || undefined : undefined,
+          cwd: typeof item.cwd === 'string' ? item.cwd.trim() || undefined : undefined,
           startedAt: asString(item.startedAt, ''),
           finishedAt: typeof item.finishedAt === 'string' && item.finishedAt ? item.finishedAt : undefined,
           durationMs: asOptionalNumber(item.durationMs),
@@ -196,7 +206,7 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
 
   const edges: SwarmEdge[] = Array.isArray(data.edges)
     ? data.edges
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item) => ({
           from: asString(item.from, ''),
           to: asString(item.to, ''),
@@ -209,7 +219,7 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
 
   const feed: SwarmFeedItem[] = Array.isArray(data.feed)
     ? data.feed
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item, idx) => ({
           id: asString(item.id, `feed-${idx + 1}`),
           at: asString(item.at, ''),
@@ -225,15 +235,15 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
 
   const activations: SwarmActivation[] = Array.isArray(data.activations)
     ? data.activations
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item) => ({
           cwd: asString(item.cwd, ''),
-          active: Boolean(item.active),
+          active: item.active === true,
           mode: asString(item.mode, 'default'),
           note: typeof item.note === 'string' && item.note ? item.note : undefined,
           roles: Array.isArray(item.roles)
             ? item.roles
-                .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+                .filter(isRecord)
                 .map((r) => ({
                   name: asString(r.name, ''),
                   model: asString(r.model, ''),
@@ -245,10 +255,7 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
         .filter((a) => a.cwd)
     : [];
 
-  const rawCurrent =
-    data.currentProject && typeof data.currentProject === 'object'
-      ? (data.currentProject as Record<string, unknown>)
-      : null;
+  const rawCurrent = isRecord(data.currentProject) ? data.currentProject : null;
   const currentProject: SwarmCurrentProject | undefined = rawCurrent
     ? {
         key: asString(rawCurrent.key, ''),
@@ -259,13 +266,13 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
 
   const projects: SwarmProjectInfo[] = Array.isArray(data.projects)
     ? data.projects
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .filter(isRecord)
         .map((item) => ({
           key: asString(item.key, ''),
           cwd: asString(item.cwd, ''),
           label: asString(item.label, '默认工作区'),
           updatedAt: asString(item.updatedAt, ''),
-          active: Boolean(item.active),
+          active: item.active === true,
           workingCount: asNumber(item.workingCount, 0),
           memberCount: asNumber(item.memberCount, 1),
         }))

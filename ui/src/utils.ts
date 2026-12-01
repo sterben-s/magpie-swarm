@@ -48,11 +48,12 @@ export function formatHarnessLabel(harness?: string): string {
   return raw;
 }
 
-export function normalizeTaskState(state?: string): 'working' | 'pending' | 'done' | 'error' {
+export function normalizeTaskState(state?: string): 'working' | 'pending' | 'done' | 'error' | 'paused' {
   const s = (state || '').toLowerCase().trim();
   if (s === 'working' || s === 'running' || s === 'in_progress') return 'working';
   if (s === 'done' || s === 'completed' || s === 'success') return 'done';
-  if (s === 'error' || s === 'failed' || s === 'blocked' || s === 'cancelled') return 'error';
+  if (s === 'paused') return 'paused';
+  if (s === 'error' || s === 'failed' || s === 'blocked' || s === 'cancelled' || s === 'interrupted') return 'error';
   return 'pending';
 }
 
@@ -64,12 +65,13 @@ export function formatTaskStateLabel(state?: string): string {
   if (s === 'error' || s === 'failed') return '失败';
   if (s === 'paused') return '已暂停';
   if (s === 'cancelled') return '已取消';
+  if (s === 'interrupted') return '已中断';
   return '待办';
 }
 
 export function normalizeMemberStatus(status?: string): 'working' | 'idle' | 'error' {
   const s = (status || '').toLowerCase().trim();
-  if (s === 'working' || s === 'busy' || s === 'running') return 'working';
+  if (s === 'working' || s === 'busy' || s === 'running' || s === 'in_progress') return 'working';
   if (s === 'error' || s === 'failed' || s === 'offline') return 'error';
   return 'idle';
 }
@@ -78,7 +80,7 @@ export function formatMemberStatusLabel(status?: string): string {
   const normalized = normalizeMemberStatus(status);
   if (normalized === 'working') return '执行中';
   if (normalized === 'error') return '异常';
-  return '空闲';
+  return '待命';
 }
 
 export function formatTime(iso?: string): string {

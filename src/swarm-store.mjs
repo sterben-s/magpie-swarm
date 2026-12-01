@@ -11,6 +11,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isPidAlive, withFileTransaction, writeJsonAtomically } from './file-transaction.mjs';
+import { readAuthEnvEntries, sanitizeSecret } from './magpie-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -132,11 +134,15 @@ function normalizeActivationRoles(rawRoles) {
     });
 }
 
+function redactBoardText(text) {
+  return readAuthEnvEntries().reduce((safe, [, key]) => sanitizeSecret(safe, key), sanitizeSecret(text));
+}
+
 /**
  * 截断预览文本，避免超长 prompt 或输出撑爆状态文件。
  */
 export function truncateText(text, maxLen = 160) {
-  const cleaned = String(text ?? '')
+  const cleaned = redactBoardText(text)
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
@@ -147,7 +153,7 @@ export function truncateText(text, maxLen = 160) {
  * 保留换行与段落格式的长文安全截断（用于看板消息展开查看全文，默认保留 6000 字）。
  */
 export function truncateDetailText(text, maxLen = 6000) {
-  const cleaned = String(text ?? '')
+  const cleaned = redactBoardText(text)
     .replace(/\r\n/g, '\n')
     .trim();
   if (!cleaned) return '';
@@ -323,7 +329,7 @@ export function normalizeSwarmState(raw) {
           })
       : [],
     tasks: Array.isArray(raw.tasks)
-      ? raw.tasks.filter((t) => t && typeof t.id === 'string').slice(0, MAX_SWARM_TASKS)
+      ? raw.tasks.filter((t) => t && typeof t.id === 'string')
       : [],
     edges: Array.isArray(raw.edges)
       ? raw.edges.filter((e) => e && typeof e.from === 'string' && typeof e.to === 'string')
@@ -389,6 +395,7 @@ function normalizeProjectBucket(raw, { cwd = '', key = DEFAULT_PROJECT_KEY } = {
     ...(typeof raw?.coordinatorConversationId === 'string' && raw.coordinatorConversationId.trim()
       ? { coordinatorConversationId: raw.coordinatorConversationId.trim() }
       : {}),
+    boardGeneration: Number.isSafeInteger(raw?.boardGeneration) ? raw.boardGeneration : 0,
     updatedAt: normalized.updatedAt,
     goal: normalized.goal,
     threads: normalized.threads,
@@ -409,6 +416,7 @@ function createEmptyRootState(nowIso = new Date().toISOString()) {
   });
   return {
     version: 2,
+    boardGeneration: 0,
     activeProject: DEFAULT_PROJECT_KEY,
     projects: {
       [DEFAULT_PROJECT_KEY]: defaultBucket,
@@ -463,6 +471,8 @@ export function normalizeRootState(raw) {
         : keys[0];
     return {
       version: 2,
+      boardGeneration: Math.max(0, Number.isSafeInteger(raw.boardGeneration) ? raw.boardGeneration : 0,
+        ...Object.values(projects).map((bucket) => bucket.boardGeneration)),
       activeProject,
       projects,
       activations,
@@ -480,6 +490,7 @@ export function normalizeRootState(raw) {
   const bucket = normalizeProjectBucket(v1, { cwd: inferredCwd, key });
   return {
     version: 2,
+    boardGeneration: bucket.boardGeneration,
     activeProject: key,
     projects: {
       [key]: bucket,
@@ -502,10 +513,10 @@ export function createSwarmStore(options = {}) {
 
   let writeChain = Promise.resolve();
 
-  async function readRootFromDisk() {
+  async function readRootFromDisk(file = stateFile) {
     let raw;
     try {
-      raw = await fs.readFile(stateFile, 'utf8');
+      raw = await fs.readFile(file, 'utf8');
     } catch (err) {
       if (err && err.code === 'ENOENT') {
         return createEmptyRootState();
@@ -524,31 +535,28 @@ export function createSwarmStore(options = {}) {
     }
   }
 
-  async function writeRootAtomically(root) {
-    const normalized = normalizeRootState(root);
-    for (const bucket of Object.values(normalized.projects)) {
-      bucket.tasks = bucket.tasks.slice(0, maxTasks);
-      bucket.feed = bucket.feed.slice(0, maxFeed);
-    }
-    const payload = JSON.stringify(normalized, null, 2);
-
-    const dir = path.dirname(stateFile);
-    await fs.mkdir(dir, { recursive: true });
-    const tempFile = `${stateFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
-    await fs.writeFile(tempFile, `${payload}\n`, 'utf8');
-    await fs.rename(tempFile, stateFile);
-    return normalized;
-  }
-
-  /**
-   * 串行执行“读取根仓 -> 变更 -> 原子落盘”事务。
-   */
   function withRootMutation(mutator) {
-    const task = writeChain.then(async () => {
-      const root = await readRootFromDisk();
-      const extra = await mutator(root);
-      const saved = await writeRootAtomically(root);
-      return { root: saved, extra };
+    const task = withFileTransaction(stateFile, async (file) => {
+      let root = await readRootFromDisk(file);
+      const extra = mutator(root);
+      if (extra !== false) {
+        root = normalizeRootState(root);
+        for (const bucket of Object.values(root.projects)) {
+          let historyCount = 0;
+          const evicted = new Set();
+          bucket.tasks = bucket.tasks.filter((task) => {
+            if (task.state === 'working' || historyCount++ < maxTasks) return true;
+            evicted.add(task.id);
+            return false;
+          });
+          for (const thread of bucket.threads) {
+            thread.taskIds = thread.taskIds.filter((id) => !evicted.has(id));
+          }
+          bucket.feed = bucket.feed.slice(0, maxFeed);
+        }
+        await writeJsonAtomically(file, root);
+      }
+      return { root, extra };
     });
     writeChain = task.catch(() => {});
     return task;
@@ -557,13 +565,19 @@ export function createSwarmStore(options = {}) {
   /**
    * 根据 cwd / projectKey / filePaths 定位或创建目标项目分仓。
    */
-  function resolveProjectBucket(root, { cwd, projectKey, filePaths, createIfMissing = true, setActive = false } = {}) {
+  function resolveProjectBucket(root, { cwd, projectKey, filePaths, createIfMissing = true, setActive = false, requireExisting = false } = {}) {
     const nowIso = new Date().toISOString();
+    const explicitKey = typeof projectKey === 'string' ? projectKey.trim() : '';
+    const cwdKey = typeof cwd === 'string' && cwd.trim() ? getProjectKey(cwd) : '';
     let targetKey = '';
 
-    if (typeof projectKey === 'string' && projectKey.trim() && root.projects[projectKey.trim()]) {
-      targetKey = projectKey.trim();
-    } else if (typeof cwd === 'string' && cwd.trim()) {
+    if (explicitKey && cwdKey && explicitKey !== cwdKey) {
+      throw new Error('项目选择器冲突：project_key 与 cwd 指向不同分仓。');
+    }
+    if (explicitKey) {
+      if (!Object.hasOwn(root.projects, explicitKey)) throw new Error(`项目分仓不存在：${explicitKey}`);
+      targetKey = explicitKey;
+    } else if (cwdKey) {
       const normCwd = normalizeProjectCwd(cwd);
       const key = getProjectKey(normCwd);
       if (!root.projects[key] && createIfMissing) {
@@ -581,14 +595,16 @@ export function createSwarmStore(options = {}) {
           root.projects[key] = promoted;
           root.activeProject = key;
         } else {
-          root.projects[key] = normalizeProjectBucket(createEmptySwarmState(nowIso), {
-            cwd: normCwd,
-            key,
-          });
+          root.projects[key] = normalizeProjectBucket({
+            ...createEmptySwarmState(nowIso),
+            boardGeneration: root.boardGeneration,
+          }, { cwd: normCwd, key });
         }
       }
       if (root.projects[key]) {
         targetKey = key;
+      } else if (requireExisting) {
+        throw new Error(`项目分仓不存在：${key}`);
       }
     } else if (Array.isArray(filePaths) && filePaths.length > 0) {
       // 未显式传 cwd 时，尝试按文件路径前缀自动归入对应已有项目仓
@@ -635,15 +651,15 @@ export function createSwarmStore(options = {}) {
   /**
    * 组装某个项目分仓的对外兼容快照（含 currentProject 与所有项目分仓摘要 projects 列表）。
    */
-  function buildProjectSnapshot(root, { cwd, projectKey } = {}) {
-    const bucket = resolveProjectBucket(root, {
-      cwd,
-      projectKey,
-      createIfMissing: false,
-      setActive: false,
-    });
+  function buildProjectSnapshot(root, { cwd, projectKey, requireExisting } = {}) {
+    const cwdKey = typeof cwd === 'string' && cwd.trim() ? getProjectKey(cwd) : '';
+    const requestedKey = projectKey?.trim() || cwdKey;
+    const missingCwd = !requireExisting && !projectKey?.trim() && cwdKey && !Object.hasOwn(root.projects, cwdKey);
+    const bucket = missingCwd
+      ? normalizeProjectBucket({ boardGeneration: root.boardGeneration }, { cwd, key: requestedKey })
+      : resolveProjectBucket(root, { cwd, projectKey, createIfMissing: false, requireExisting: true });
 
-    const allBuckets = Object.values(root.projects);
+    const allBuckets = missingCwd ? [bucket] : Object.values(root.projects);
     const hasRealProjects = allBuckets.some((b) => b.key !== DEFAULT_PROJECT_KEY);
     const visibleBuckets = allBuckets.filter((b) => {
       if (b.key === bucket.key) return true;
@@ -690,6 +706,7 @@ export function createSwarmStore(options = {}) {
     };
 
     return {
+      boardGeneration: bucket.boardGeneration,
       updatedAt: bucket.updatedAt,
       goal: bucket.goal,
       threads: bucket.threads,
@@ -697,7 +714,7 @@ export function createSwarmStore(options = {}) {
       tasks: bucket.tasks,
       edges: bucket.edges,
       feed: bucket.feed,
-      activations: root.activations,
+      activations: missingCwd ? [] : root.activations,
       currentProject: {
         key: currentMeta.key,
         cwd: currentMeta.cwd,
@@ -746,10 +763,10 @@ export function createSwarmStore(options = {}) {
   /**
    * 获取指定项目分仓（或当前默认活跃仓）的完整状态快照。
    */
-  async function getSnapshot({ cwd, projectKey } = {}) {
+  async function getSnapshot({ cwd, projectKey, requireExisting } = {}) {
     await writeChain;
     const root = await readRootFromDisk();
-    return buildProjectSnapshot(root, { cwd, projectKey });
+    return buildProjectSnapshot(root, { cwd, projectKey, requireExisting });
   }
 
   /**
@@ -760,7 +777,10 @@ export function createSwarmStore(options = {}) {
     let targetKey = projectKey;
     const { root } = await withRootMutation((rootDraft) => {
       if (clearAll) {
+        resolveProjectBucket(rootDraft, { cwd, projectKey, createIfMissing: false, requireExisting: true });
         const emptyRoot = createEmptyRootState();
+        rootDraft.boardGeneration += 1;
+        emptyRoot.projects[DEFAULT_PROJECT_KEY].boardGeneration = rootDraft.boardGeneration;
         rootDraft.version = 2;
         rootDraft.activeProject = emptyRoot.activeProject;
         rootDraft.projects = emptyRoot.projects;
@@ -772,10 +792,11 @@ export function createSwarmStore(options = {}) {
         cwd,
         projectKey,
         createIfMissing: false,
-        setActive: false,
+        requireExisting: true,
       });
       targetKey = bucket.key;
       const empty = createEmptySwarmState();
+      bucket.boardGeneration += 1;
       bucket.updatedAt = empty.updatedAt;
       bucket.goal = empty.goal;
       bucket.threads = [];
@@ -807,6 +828,7 @@ export function createSwarmStore(options = {}) {
     const taskId = nextId('task');
     let assignedMemberId = '';
     let assignedProjectKey = DEFAULT_PROJECT_KEY;
+    let boardGeneration;
 
     await withRootMutation((root) => {
       const state = resolveProjectBucket(root, {
@@ -816,6 +838,7 @@ export function createSwarmStore(options = {}) {
         setActive: Boolean(cwd && cwd.trim()),
       });
       assignedProjectKey = state.key;
+      boardGeneration = state.boardGeneration;
       state.updatedAt = nowIso;
       const identity = resolveMemberIdentity({
         harness,
@@ -874,13 +897,14 @@ export function createSwarmStore(options = {}) {
         model: member.model,
         harness: member.harness,
         state: 'working',
+        ownerPid: process.pid,
+        dispatchTool: toolName,
+        ...(sessionId ? { sessionId } : {}),
+        ...(cwd || state.cwd ? { cwd: normalizeProjectCwd(cwd || state.cwd) } : {}),
         startedAt: nowIso,
         summary: `正在通过 ${toolName} 执行中...`,
         ...(preview ? { promptPreview: preview } : {}),
       });
-      if (state.tasks.length > maxTasks) {
-        state.tasks.length = maxTasks;
-      }
 
       // 若指定 threadId 且存在于 threads 中，自动将新任务归入该工作线
       const cleanThreadId = typeof threadId === 'string' ? threadId.trim() : '';
@@ -920,8 +944,22 @@ export function createSwarmStore(options = {}) {
       taskId,
       memberId: assignedMemberId,
       projectKey: assignedProjectKey,
+      boardGeneration,
+      roleName,
       startedAtMs: Date.now(),
     };
+  }
+
+  function findWorkingDispatch(root, context) {
+    let state = root.projects[context.projectKey];
+    // The initial default bucket can be promoted while its first task is running.
+    if (context.projectKey === DEFAULT_PROJECT_KEY && !state) {
+      state = Object.values(root.projects).find((bucket) =>
+        bucket.tasks.some((task) => task.id === context.taskId));
+    }
+    if (!state || state.boardGeneration !== context.boardGeneration) return null;
+    const task = state.tasks.find((item) => item.id === context.taskId && item.state === 'working');
+    return task ? { state, task } : null;
   }
 
   /**
@@ -937,17 +975,12 @@ export function createSwarmStore(options = {}) {
     }
     const nowIso = new Date().toISOString();
     await withRootMutation((root) => {
-      const state = resolveProjectBucket(root, {
-        projectKey: dispatchCtx.projectKey,
-        cwd,
-        createIfMissing: false,
-        setActive: false,
-      });
-      const task = state.tasks.find((t) => t.id === dispatchCtx.taskId);
-      if (!task || task.state !== 'working') {
-        return;
-      }
+      const dispatch = findWorkingDispatch(root, dispatchCtx);
+      if (!dispatch) return false;
+      const { state, task } = dispatch;
       state.updatedAt = nowIso;
+      if (typeof sessionId === 'string' && sessionId.trim()) task.sessionId = sessionId.trim();
+      if (typeof cwd === 'string' && cwd.trim()) task.cwd = normalizeProjectCwd(cwd);
       const cleanAct = typeof activity === 'string' && activity.trim() ? truncateText(activity, 120) : '';
       const validTotal =
         typeof stepTotal === 'number' && Number.isFinite(stepTotal) && stepTotal > 0
@@ -975,7 +1008,7 @@ export function createSwarmStore(options = {}) {
           if (validIndex !== undefined) member.stepIndex = validIndex;
         }
         if (Array.isArray(todos)) {
-          member.todos = todos.slice(0, 8).map((item) => ({
+          member.todos = todos.slice(0, 20).map((item) => ({
             text: truncateText(String(item?.text || ''), 80),
             status: String(item?.status || 'pending'),
           }));
@@ -996,38 +1029,33 @@ export function createSwarmStore(options = {}) {
    * 遍历全部项目分仓，将来自旧进程意外中断的孤立 working 任务与成员收敛为已中断/idle，避免面板永久卡在假活跃态。
    */
   async function reconcileStaleWorking() {
-    const currentRoot = await readRootFromDisk();
-    const hasStale = Object.values(currentRoot.projects).some(
-      (b) =>
-        b.tasks.some((t) => t.state === 'working') ||
-        b.members.some((m) => m.id !== 'coordinator' && m.status === 'working')
-    );
-    if (!hasStale) {
-      return buildProjectSnapshot(currentRoot);
-    }
-    const nowIso = new Date().toISOString();
     const { root } = await withRootMutation((rootDraft) => {
+      const nowIso = new Date().toISOString();
+      let changed = false;
       for (const bucket of Object.values(rootDraft.projects)) {
         let bucketChanged = false;
-        for (const t of bucket.tasks) {
-          if (t.state === 'working') {
-            t.state = 'error';
-            t.finishedAt = nowIso;
-            t.summary = 'MCP 服务重启，任务已中断';
+        for (const task of bucket.tasks) {
+          if (task.state === 'working' && !isPidAlive(task.ownerPid)) {
+            task.state = 'error';
+            task.finishedAt = nowIso;
+            task.summary = 'MCP 服务重启，任务已中断';
             bucketChanged = true;
           }
         }
-        for (const m of bucket.members) {
-          if (m.status === 'working') {
-            m.status = 'idle';
-            delete m.activity;
+        const workingMembers = new Set(bucket.tasks.filter((t) => t.state === 'working').map((t) => t.memberId));
+        for (const member of bucket.members) {
+          if (member.id !== 'coordinator' && member.status === 'working' && !workingMembers.has(member.id)) {
+            member.status = 'idle';
+            delete member.activity;
             bucketChanged = true;
           }
         }
         if (bucketChanged) {
           bucket.updatedAt = nowIso;
+          changed = true;
         }
       }
+      return changed;
     });
     return buildProjectSnapshot(root);
   }
@@ -1038,7 +1066,7 @@ export function createSwarmStore(options = {}) {
   async function archiveMember(memberId, { cwd, projectKey } = {}) {
     const targetId = typeof memberId === 'string' ? memberId.trim() : '';
     if (!targetId || targetId === 'coordinator') {
-      return getSnapshot({ cwd, projectKey });
+      return getSnapshot({ cwd, projectKey, requireExisting: true });
     }
     const nowIso = new Date().toISOString();
     let resolvedKey = projectKey;
@@ -1047,7 +1075,7 @@ export function createSwarmStore(options = {}) {
         cwd,
         projectKey,
         createIfMissing: false,
-        setActive: false,
+        requireExisting: true,
       });
       resolvedKey = bucket.key;
       const m = bucket.members.find((item) => item.id === targetId);
@@ -1073,7 +1101,7 @@ export function createSwarmStore(options = {}) {
         cwd,
         projectKey,
         createIfMissing: false,
-        setActive: false,
+        requireExisting: true,
       });
       resolvedKey = bucket.key;
       let changed = false;
@@ -1106,28 +1134,24 @@ export function createSwarmStore(options = {}) {
         : undefined;
 
     await withRootMutation((root) => {
-      const state = resolveProjectBucket(root, {
-        projectKey: dispatchCtx.projectKey,
-        cwd,
-        createIfMissing: true,
-        setActive: false,
-      });
+      const dispatch = findWorkingDispatch(root, dispatchCtx);
+      if (!dispatch) return false;
+      const { state, task } = dispatch;
       state.updatedAt = nowIso;
-
-      const task = state.tasks.find((t) => t.id === dispatchCtx.taskId);
       const targetState = paused ? 'paused' : ok ? 'done' : 'error';
       const cleanSummary = truncateText(
         summary || (paused ? '任务已暂停（可按 session_id 续跑）' : ok ? '执行完成' : '执行失败'),
         220
       );
 
-      if (task) {
-        task.state = targetState;
-        task.finishedAt = nowIso;
-        if (durationMs !== undefined) task.durationMs = durationMs;
-        if (model && model.trim()) task.model = model.trim();
-        task.summary = cleanSummary;
-      }
+      task.state = targetState;
+      if (sessionId) task.sessionId = sessionId;
+      if (cwd || task.cwd || state.cwd) task.cwd = normalizeProjectCwd(cwd || task.cwd || state.cwd);
+      delete task.ownerPid;
+      task.finishedAt = nowIso;
+      if (durationMs !== undefined) task.durationMs = durationMs;
+      if (model && model.trim()) task.model = model.trim();
+      task.summary = cleanSummary;
 
       const member = state.members.find((m) => m.id === dispatchCtx.memberId);
       if (member) {
@@ -1146,20 +1170,20 @@ export function createSwarmStore(options = {}) {
       }
 
       // 若 claude_run / claude_resume 返回了 sessionId 且该 cwd 已有激活记录，同步记录最新 sessionId 便于恢复记忆
-      if ((ok || paused) && sessionId && cwd) {
+      if ((ok || paused) && sessionId && state.cwd) {
         const effectiveModel = (model && model.trim()) || member?.model || 'default';
-        const activation = root.activations.find((a) => isSameCwd(a.cwd, cwd));
+        const activation = root.activations.find((a) => isSameCwd(a.cwd, state.cwd));
         if (activation) {
           activation.updatedAt = nowIso;
           if (!Array.isArray(activation.roles)) {
             activation.roles = [];
           }
-          let matchedRole = activation.roles.find(
-            (r) => r.model === effectiveModel || r.sessionId === sessionId
-          );
-          if (!matchedRole && effectiveModel === 'default' && activation.roles.length === 1) {
-            matchedRole = activation.roles[0];
-          }
+          const roleName = dispatchCtx.roleName?.trim();
+          const sameModel = activation.roles.filter((r) => r.model === effectiveModel);
+          const matchedRole = activation.roles.find((r) => r.name === roleName) ||
+            activation.roles.find((r) => r.name === member?.name) ||
+            (!roleName && (activation.roles.find((r) => r.sessionId === sessionId) ||
+              (sameModel.length === 1 ? sameModel[0] : undefined)));
           if (matchedRole) {
             matchedRole.sessionId = sessionId;
             if (effectiveModel !== 'default') {
@@ -1199,58 +1223,50 @@ export function createSwarmStore(options = {}) {
   /**
    * 兜底将指定项目分仓内匹配成员/全部残留 working 任务收敛为 paused + idle（配合前端/总控一键暂停）。
    */
-  async function pauseWorkingTasks({ cwd, projectKey, memberId, roleName, all = false, reason } = {}) {
-    const cleanMemberId = typeof memberId === 'string' ? memberId.trim() : '';
-    const cleanRole = typeof roleName === 'string' ? roleName.trim() : '';
-    const cleanReason =
-      typeof reason === 'string' && reason.trim()
-        ? reason.trim()
-        : '任务已暂停（可按 session_id 续跑）';
+  async function pauseWorkingTasks({ cwd, projectKey, memberId, roleName, taskId, taskIds, boardGeneration, all = false, reason } = {}) {
+    const cleanMemberId = memberId?.trim();
+    const cleanRole = roleName?.trim();
+    const wantedIds = taskIds ? new Set(taskIds) : null;
+    const pausedTaskIds = [];
     const nowIso = new Date().toISOString();
-    let resolvedKey = projectKey;
+    let resolvedKey;
 
     const { root } = await withRootMutation((rootDraft) => {
-      const bucket = resolveProjectBucket(rootDraft, {
-        cwd,
-        projectKey,
-        createIfMissing: false,
-        setActive: false,
-      });
+      const bucket = resolveProjectBucket(rootDraft, { cwd, projectKey, createIfMissing: false, requireExisting: true });
       resolvedKey = bucket.key;
-      let changed = false;
-      const matchedMemberIds = new Set();
-
-      for (const m of bucket.members) {
-        if (m.id === 'coordinator') continue;
-        const hit =
-          all ||
-          (cleanMemberId && m.id === cleanMemberId) ||
-          (cleanRole && m.name === cleanRole);
-        if (!hit) continue;
-        matchedMemberIds.add(m.id);
-        if (m.status === 'working') {
-          m.status = 'idle';
-          delete m.activity;
-          m.lastActiveAt = nowIso;
-          changed = true;
-        }
+      if (boardGeneration !== undefined && bucket.boardGeneration !== boardGeneration) return false;
+      const memberIds = new Set(bucket.members.filter((member) =>
+        cleanMemberId ? member.id === cleanMemberId : cleanRole && member.name === cleanRole
+      ).map((member) => member.id));
+      const affectedMembers = new Set();
+      for (const task of bucket.tasks) {
+        if (task.state !== 'working' || (wantedIds && !wantedIds.has(task.id))) continue;
+        if (taskId && task.id !== taskId) continue;
+        if (!wantedIds && !taskId && !all && !memberIds.has(task.memberId)) continue;
+        // Live managed dispatches can only transition via their execution callback.
+        const managed = task.dispatchTool || ['claude-cli', 'magpie-api'].includes(task.harness);
+        if (managed) continue;
+        task.state = 'paused';
+        if (!task.cwd && bucket.cwd) task.cwd = bucket.cwd;
+        delete task.ownerPid;
+        task.finishedAt = nowIso;
+        task.summary = truncateText(reason || '手工任务记录已标为暂停', 220);
+        pausedTaskIds.push(task.id);
+        affectedMembers.add(task.memberId);
       }
-
-      for (const t of bucket.tasks) {
-        if (t.state !== 'working') continue;
-        if (!all && !matchedMemberIds.has(t.memberId)) continue;
-        t.state = 'paused';
-        t.finishedAt = nowIso;
-        t.summary = truncateText(cleanReason, 220);
-        changed = true;
+      if (pausedTaskIds.length === 0) return false;
+      for (const member of bucket.members) {
+        if (member.id === 'coordinator' || !affectedMembers.has(member.id)) continue;
+        if (bucket.tasks.some((task) => task.memberId === member.id && task.state === 'working')) continue;
+        member.status = 'idle';
+        delete member.activity;
+        member.lastActiveAt = nowIso;
       }
-
-      if (changed) {
-        bucket.updatedAt = nowIso;
-      }
+      bucket.updatedAt = nowIso;
+      return true;
     });
 
-    return buildProjectSnapshot(root, { projectKey: resolvedKey });
+    return { ...buildProjectSnapshot(root, { projectKey: resolvedKey }), pausedTaskIds };
   }
 
   /**
@@ -1273,9 +1289,11 @@ export function createSwarmStore(options = {}) {
     const nowIso = new Date().toISOString();
     let targetProjectKey = '';
     const { root } = await withRootMutation((rootDraft) => {
+      const canCreate = (resetBoard !== true && !retireMembers?.length) || active === true;
       const draft = resolveProjectBucket(rootDraft, {
         cwd,
-        createIfMissing: true,
+        createIfMissing: canCreate,
+        requireExisting: !canCreate,
         setActive: Boolean(cwd && cwd.trim()),
       });
       targetProjectKey = draft.key;
@@ -1288,6 +1306,7 @@ export function createSwarmStore(options = {}) {
       // 1. 若请求 resetBoard: true，先清空当前项目分仓的任务/成员/连线/流水（保留项目级 activations 与其他项目仓），随后再应用本次传入的字段
       if (resetBoard === true) {
         const empty = createEmptySwarmState(nowIso);
+        draft.boardGeneration += 1;
         draft.goal = empty.goal;
         draft.threads = [];
         draft.members = empty.members;
@@ -1336,7 +1355,7 @@ export function createSwarmStore(options = {}) {
           const retiredLower = new Set(retiredNames.map((n) => n.toLowerCase()));
           for (const act of rootDraft.activations) {
             if (!Array.isArray(act.roles)) continue;
-            if (cwd && !isSameCwd(act.cwd, cwd)) continue;
+            if (!isSameCwd(act.cwd, draft.cwd)) continue;
             act.roles = retireAll
               ? []
               : act.roles.filter((r) => !retiredLower.has(String(r.name || '').toLowerCase()));
@@ -1372,7 +1391,7 @@ export function createSwarmStore(options = {}) {
             : existing?.mode || 'default';
         const nextNote =
           typeof activationNote === 'string'
-            ? activationNote.trim() || undefined
+            ? redactBoardText(activationNote).trim() || undefined
             : existing?.note;
         const normalizedRoles =
           roles !== undefined ? normalizeActivationRoles(roles) : existing?.roles;
@@ -1406,10 +1425,10 @@ export function createSwarmStore(options = {}) {
 
       if (goal && typeof goal === 'object') {
         if (typeof goal.title === 'string' && goal.title.trim()) {
-          draft.goal.title = goal.title.trim();
+          draft.goal.title = redactBoardText(goal.title).trim();
         }
         if (typeof goal.line === 'string' && goal.line.trim()) {
-          draft.goal.line = goal.line.trim();
+          draft.goal.line = redactBoardText(goal.line).trim();
         }
       }
 
@@ -1446,8 +1465,11 @@ export function createSwarmStore(options = {}) {
           typeof task.model === 'string' && task.model.trim()
             ? task.model.trim()
             : existing?.model || 'Gemini';
-        const validStates = new Set(['pending', 'working', 'done', 'error', 'blocked']);
+        const validStates = new Set(['pending', 'working', 'done', 'error', 'blocked', 'paused']);
         const nextState = validStates.has(task.state) ? task.state : existing?.state || 'pending';
+        const terminal = ['done', 'error', 'paused'].includes(nextState);
+        const taskSession = typeof task.sessionId === 'string' ? task.sessionId.trim() : '';
+        const taskCwd = normalizeProjectCwd(task.cwd) || existing?.cwd || draft.cwd;
 
         let memberId = explicitMemberId || existing?.memberId || '';
         let resolvedIdentity = null;
@@ -1489,11 +1511,20 @@ export function createSwarmStore(options = {}) {
           existing.model = model;
           existing.harness = harness;
           existing.state = nextState;
+          if (taskSession) existing.sessionId = taskSession;
+          if (taskCwd) existing.cwd = taskCwd;
+          if (nextState === 'working' && isNewOrRestart) {
+            existing.ownerPid = process.pid;
+            existing.startedAt = nowIso;
+            delete existing.finishedAt;
+            delete existing.durationMs;
+          }
+          if (nextState !== 'working') delete existing.ownerPid;
           if (typeof task.summary === 'string') {
             existing.summary = cleanSummary;
           }
-          if (nextState === 'done' || nextState === 'error') {
-            existing.finishedAt = existing.finishedAt || nowIso;
+          if (terminal) {
+            existing.finishedAt ||= nowIso;
             if (existing.durationMs === undefined && existing.startedAt) {
               const startedMs = Date.parse(existing.startedAt);
               if (Number.isFinite(startedMs)) {
@@ -1510,12 +1541,12 @@ export function createSwarmStore(options = {}) {
             harness,
             state: nextState,
             startedAt: nowIso,
-            ...(nextState === 'done' || nextState === 'error' ? { finishedAt: nowIso } : {}),
+            ...(nextState === 'working' ? { ownerPid: process.pid } : {}),
+            ...(terminal ? { finishedAt: nowIso } : {}),
+            ...(taskSession ? { sessionId: taskSession } : {}),
+            ...(taskCwd ? { cwd: taskCwd } : {}),
             summary: cleanSummary || (nextState === 'working' ? '正在执行中...' : ''),
           });
-          if (draft.tasks.length > maxTasks) {
-            draft.tasks.length = maxTasks;
-          }
         }
 
         // 若指定 thread_id / threadId 且存在于 threads 中，自动将任务归入该工作线
@@ -1683,6 +1714,7 @@ export function formatSwarmSnapshotText(snapshot) {
     done: 0,
     error: 0,
     blocked: 0,
+    paused: 0,
   };
   for (const t of snapshot.tasks || []) {
     if (Object.hasOwn(counts, t.state)) {
@@ -1703,7 +1735,7 @@ export function formatSwarmSnapshotText(snapshot) {
   const lines = [
     `Magpie Swarm 调度台状态${projectTag}（更新时间：${snapshot.updatedAt}）`,
     `项目总控：${leaderLabel} | 总目标：${snapshot.goal?.title || '未设置'} — ${snapshot.goal?.line || ''}`,
-    `在岗成员：${memberText} | 任务总计：${snapshot.tasks?.length || 0}（进行中 ${counts.working} / 待办 ${counts.pending} / 已完成 ${counts.done} / 异常 ${counts.error + counts.blocked}）| 连线数：${snapshot.edges?.length || 0}`,
+    `在岗成员：${memberText} | 任务总计：${snapshot.tasks?.length || 0}（进行中 ${counts.working} / 待办 ${counts.pending} / 已完成 ${counts.done} / 已暂停 ${counts.paused} / 异常 ${counts.error + counts.blocked}）| 连线数：${snapshot.edges?.length || 0}`,
   ];
 
   if (activeProjects.length === 0) {

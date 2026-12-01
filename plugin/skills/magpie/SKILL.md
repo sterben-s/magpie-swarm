@@ -11,7 +11,7 @@ description: 启用或关闭 Magpie 跨 Harness 多模型协同模式。仅在�
 
 - **平时绝不擅自启用**：未输入 `/magpie` 且项目 `CURRENT.md` 顶部短摘要未标明处于 Magpie 模式时，不调用任何 `magpie_*` / `claude_*` 工具。
 - **开与关**：
-  - `/magpie`：在当前项目开启 **默认轻量模式**（`magpie_swarm_plan(cwd, active: true, mode: "default", ...)`）；
+  - `/magpie`：调用 `magpie_swarm_plan({ cwd, active: true, mode: "default", ... })` 激活当前项目，成功后**紧接调用 `magpie_swarm_board({ cwd })` 打开面板**。确认右侧出现「汪汪队办公室」后再派工。
   - `/magpie heavy`：开启 **重型协同模式**（仅在需要多轮密集辩论时切换，配合原生 `/swarm` 消息板）；
   - `/magpie off`：关闭当前项目协同模式（`magpie_swarm_plan(cwd, active: false)`），保留当轮看板供复盘，不写业务目录归档。
 - **新轮清空与项目专属总控名**：
@@ -60,9 +60,10 @@ description: 启用或关闭 Magpie 跨 Harness 多模型协同模式。仅在�
   - **严禁反复循环调用 `claude_task_status(wait_ms=90000/120000)` 干等消耗主控额度**。
 
 ### 可暂停与断点续跑
-- 需要临时叫停运行中的后台成员时，用户可直接在 `Magpie Swarm` 面板点「暂停 / 全部暂停」，总控也可调用 `claude_task_status({ action: "cancel", task_id | role_name | all: true })` 立刻终止进程树止血并保留 `session_id` 与结构化断点；待调整后用 `claude_resume` 无缝续跑。
+- 在面板点「暂停 / 全部暂停」，或调用 `claude_task_status({ action: "cancel", task_id })`。确认 `paused` 后，用 `claude_task_status({ task_id, wait_ms: 0 })` 读取断点，再传原 `session_id`、`cwd`、`role_name` 和接续提示调用 `claude_resume`。未确认退出时先查任务状态。
 
 ### 文件指针交接与跨会话防遗忘
+- **项目 Git 忽略**：首次写交接文件前，把 `.magpie-handoff/` 加入目标项目的 `.gitignore`。
 - **禁止大段中转粘贴**：成员间传递长文档/接口契约/详版评审报告时，由上游写入项目内 `.magpie-handoff/<主题>.md`（不纳入 Git，收口后清理），仅向主会话返回 3~5 行结论与路径。
 - **跨会话锚点**：处于激活态的项目在 `CURRENT.md` 顶部保留一行：
   `- **协同模式**：Magpie <默认/重型>模式（角色与 session_id 映射；关闭请用 /magpie off 或删除此行）`

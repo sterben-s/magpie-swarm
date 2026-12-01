@@ -5,33 +5,26 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { createDemoSnapshot } from './demo-data';
 import { paintDogSprites, snapDogs } from './pixel-dogs';
-import { SwarmSnapshot, TabId, normalizeSnapshot } from './types';
-import { GraphSubView, ReplayTiming, UiViewState, renderApp } from './views';
+import { SwarmSnapshot, TabId, isRecord, normalizeSnapshot } from './types';
+import { normalizeTaskState } from './utils';
+import { GraphSubView, UiViewState, getChronoFeed, getWorkingMembers, renderApp } from './views';
 
 const AUTO_REFRESH_INTERVAL_MS = 1500;
-
-const app = new App({ name: 'Magpie Swarm', version: '1.0.0' }, {});
+const TOOL_CALL_TIMEOUT_MS = 12000;
+const app = new App({ name: 'Magpie Swarm', version: '2.0.1' }, {});
 
 let backendSnapshot: SwarmSnapshot = normalizeSnapshot({});
 let lastBackendSignature = '';
-
-function buildSnapshotSignature(snap: SwarmSnapshot): string {
-  const projKey = snap.currentProject?.key || '';
-  const projListSig = (snap.projects || [])
-    .map((p) => `${p.key}:${p.active ? 1 : 0}:${p.workingCount}:${p.memberCount}`)
-    .join(',');
-  const memberSig = snap.members
-    .map(
-      (m) =>
-        `${m.id}:${m.name}:${m.status}:${m.calls}:${m.stepIndex ?? 0}/${m.stepTotal ?? 0}:${m.activity || ''}:${m.archived ? 1 : 0}:${m.sessionId || ''}:${m.lastActiveAt || ''}`
-    )
-    .join(',');
-  const taskSig = snap.tasks.map((t) => `${t.id}:${t.state}:${t.summary || ''}`).join(',');
-  const headFeed = snap.feed[0]?.id || '';
-  return `${projKey}|${projListSig}|${snap.updatedAt}|${snap.feed.length}|${headFeed}|${memberSig}|${taskSig}`;
-}
 let demoSnapshot: SwarmSnapshot = createDemoSnapshot();
+let replaySnapshot: SwarmSnapshot | null = null;
 let hasReceivedResult = false;
+let requestSeq = 0;
+let hostInputSeq: number | null = null;
+let refreshRequest: AbortController | null = null;
+let mutationRequest: AbortController | null = null;
+let refreshQueued = false;
+let disposed = false;
+const windowEvents = new AbortController();
 let pollTimer: number | null = null;
 let noteTimer: number | null = null;
 let replayTimer: number | null = null;
@@ -65,8 +58,11 @@ const uiState: UiViewState = {
   connected: false,
   isStandalone: typeof window !== 'undefined' && window.parent === window,
   isRefreshing: false,
-  isClearing: false,
+  isMutating: false,
+  isSwitchingProject: false,
+  confirmation: null,
   statusNote: '',
+  manualCopyMemberId: null,
   errorMessage: '',
   expandedFeedIds: new Set<string>(),
   expandedMemberIds: new Set<string>(),
@@ -103,6 +99,7 @@ function setStatusNote(text: string, autoHideMs = 2500): void {
   }
   if (text && autoHideMs > 0) {
     noteTimer = window.setTimeout(() => {
+      noteTimer = null;
       uiState.statusNote = '';
       render();
     }, autoHideMs);
@@ -110,7 +107,29 @@ function setStatusNote(text: string, autoHideMs = 2500): void {
 }
 
 function getActiveSnapshot(): SwarmSnapshot {
-  return uiState.demoMode ? demoSnapshot : backendSnapshot;
+  return replaySnapshot ?? (uiState.demoMode ? demoSnapshot : backendSnapshot);
+}
+
+function invalidateRefresh(): void {
+  requestSeq++;
+  refreshRequest?.abort();
+  refreshRequest = null;
+  uiState.isRefreshing = false;
+}
+
+function beginReplay(): void {
+  if (replaySnapshot) return;
+  const snapshot = getActiveSnapshot();
+  replaySnapshot = { ...snapshot, feed: getChronoFeed(snapshot.feed) };
+  uiState.confirmation = null;
+  invalidateRefresh();
+  stopPolling();
+}
+
+function endReplay(): void {
+  stopReplayPlayback();
+  replaySnapshot = null;
+  uiState.replayIdx = null;
 }
 
 function stopReplayPlayback(): void {
@@ -122,13 +141,15 @@ function stopReplayPlayback(): void {
 }
 
 function resetTransientFilters(clearExpanded: boolean): void {
-  stopReplayPlayback();
-  uiState.replayIdx = null;
+  endReplay();
+  uiState.confirmation = null;
+  uiState.manualCopyMemberId = null;
   uiState.selectedNodeId = null;
   uiState.overviewMemberFilter = null;
   uiState.boardChipFilter = '';
   if (clearExpanded) {
     uiState.expandedFeedIds.clear();
+    uiState.expandedMemberIds.clear();
     uiState.threadOpenOverrides.clear();
     uiState.boardFromFilter = '';
     uiState.boardToFilter = '';
@@ -163,18 +184,15 @@ function scheduleReplayStep(): void {
     render();
     return;
   }
-  const delay = computeReplayDelay(current + 1);
+  const delay = computeReplayDelay(current);
   replayTimer = window.setTimeout(() => {
+    replayTimer = null;
     if (!uiState.replayPlaying) return;
     const next = Math.min(total, (uiState.replayIdx ?? 0) + 1);
     uiState.replayIdx = next;
+    if (next === total) uiState.replayPlaying = false;
     render();
-    if (next < total) {
-      scheduleReplayStep();
-    } else {
-      uiState.replayPlaying = false;
-      render();
-    }
+    if (uiState.replayPlaying) scheduleReplayStep();
   }, delay);
 }
 
@@ -213,17 +231,18 @@ function scrollMessageIntoViewAfterCollapse(msgId: string): void {
 
 function render(): void {
   const root = document.getElementById('app');
-  if (!root) return;
+  if (!root || disposed) return;
 
-  const active = document.activeElement as HTMLInputElement | null;
-  const searchFocus =
-    active && (active.id === 'b-search' || active.id === 'm-search') && root.contains(active)
-      ? {
-          id: active.id,
-          start: active.selectionStart ?? active.value.length,
-          end: active.selectionEnd ?? active.value.length,
-        }
-      : null;
+  const active = document.activeElement;
+  const selector = active && root.contains(active) ? getFocusSelector(active) : '';
+  const selection = active instanceof HTMLInputElement && active.type === 'search'
+    ? [active.selectionStart, active.selectionEnd] as const : null;
+  const stepScroll = new Map(
+    Array.from(root.querySelectorAll<HTMLElement>('.o2-md-steps.scrollable'))
+      .map((list) => [list.dataset.memberId, list.scrollTop] as const)
+  );
+  const graphViewport = root.querySelector('#hv-view');
+  const graphScroll = graphViewport ? [graphViewport.scrollLeft, graphViewport.scrollTop] as const : null;
 
   uiState.containerWidth = measureAvailableWidth();
   root.innerHTML = renderApp(getActiveSnapshot(), uiState);
@@ -240,16 +259,23 @@ function render(): void {
   });
 
   if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-    window.requestAnimationFrame(() => snapDogs(root));
+    window.requestAnimationFrame(() => { if (!disposed) snapDogs(root); });
   }
 
-  if (searchFocus) {
-    const inp = document.getElementById(searchFocus.id) as HTMLInputElement | null;
-    if (inp) {
-      inp.focus({ preventScroll: true });
-      inp.setSelectionRange(searchFocus.start, searchFocus.end);
-    }
-  }
+  root.querySelectorAll<HTMLElement>('.o2-md-steps.scrollable').forEach((list) => {
+    list.scrollTop = stepScroll.get(list.dataset.memberId) ?? 0;
+  });
+  if (graphScroll) root.querySelector('#hv-view')?.scrollTo(...graphScroll);
+  const nextFocus = selector ? root.querySelector<HTMLElement | SVGElement>(selector) : null;
+  nextFocus?.focus({ preventScroll: true });
+  if (nextFocus instanceof HTMLInputElement && selection) nextFocus.setSelectionRange(...selection);
+}
+
+function getFocusSelector(element: Element): string {
+  if (element.id) return `#${CSS.escape(element.id)}`;
+  const attrs = Array.from(element.attributes).filter(({ name }) => name.startsWith('data-') && name !== 'data-command');
+  if (!attrs.length) return '';
+  return CSS.escape(element.localName) + attrs.map(({ name, value }) => `[${name}="${CSS.escape(value)}"]`).join('');
 }
 
 function applyHostContext(ctx: ReturnType<App['getHostContext']>): void {
@@ -262,16 +288,87 @@ function applyHostContext(ctx: ReturnType<App['getHostContext']>): void {
   }
 }
 
-const TOOL_CALL_TIMEOUT_MS = 12000;
+type ToolResult = Awaited<ReturnType<App['callServerTool']>>;
+type StateAction = 'refresh' | 'clear' | 'archive_errors' | 'cancel_task';
+
+function getToolText(result: ToolResult): string {
+  return result.content?.map((item) => item.type === 'text' ? item.text : '').filter(Boolean).join('\n') || '';
+}
+
+function getResultSnapshot(result: ToolResult): SwarmSnapshot | null {
+  const data = result.structuredContent;
+  if (!isRecord(data)) return null;
+  const raw = data.snapshot ?? data;
+  if (!isRecord(raw) || !Array.isArray(raw.members) || !Array.isArray(raw.tasks) || !Array.isArray(raw.feed)) return null;
+  return normalizeSnapshot(raw);
+}
+
+function applySnapshot(snapshot: SwarmSnapshot, projectKey: string | null): boolean {
+  if (projectKey && snapshot.currentProject?.key !== projectKey) {
+    throw new Error('返回的项目与当前选择不一致，请重试。');
+  }
+  const signature = JSON.stringify(snapshot);
+  const changed = signature !== lastBackendSignature || uiState.isSwitchingProject || Boolean(uiState.errorMessage);
+  backendSnapshot = snapshot;
+  lastBackendSignature = signature;
+  hasReceivedResult = true;
+  uiState.isSwitchingProject = false;
+  uiState.errorMessage = '';
+  return changed;
+}
+
+function getPauseReceipt(result: ToolResult, before: SwarmSnapshot, after: SwarmSnapshot, memberId?: string): string {
+  const text = getToolText(result);
+  const data = result.structuredContent;
+  const cancel = isRecord(data?.cancelResult) ? data.cancelResult : data;
+  const confirmed = cancel?.cancelledCount ?? cancel?.cancelled_count;
+  const alreadyFinished = cancel?.alreadyFinishedCount ?? cancel?.already_finished_count;
+  const unconfirmed = cancel?.unconfirmedCount ?? cancel?.unconfirmed_count;
+  const unconfirmedBoard = cancel?.unconfirmedBoardCount;
+  const boardPaused = cancel?.boardPausedCount;
+  const hasUnconfirmedStatus = cancel?.status === 'unconfirmed' || cancel?.unconfirmed === true
+    || (Array.isArray(cancel?.tasks) && cancel.tasks.some((task) =>
+      isRecord(task) && (task.status === 'unconfirmed' || task.termination_unconfirmed === true)
+    ));
+  const noMatch = '未找到运行中任务（可能已结束）';
+  const pendingExit = '已发送终止信号，部分进程尚未确认退出';
+  const finishedNote = (count: number) => `${count > 1 ? `${count} 个` : ''}任务已先一步完成（无需暂停）`;
+  const receipt: string[] = [];
+  if (typeof confirmed === 'number' && confirmed > 0) receipt.push(`已暂停 ${confirmed} 个后台任务`);
+  if (typeof alreadyFinished === 'number' && alreadyFinished > 0) receipt.push(finishedNote(alreadyFinished));
+  if (typeof unconfirmed === 'number' && unconfirmed > 0) receipt.push(`${pendingExit}（${unconfirmed} 个任务）`);
+  else if (hasUnconfirmedStatus || /未确认退出\s*[1-9]/.test(text)) receipt.push(pendingExit);
+  if (typeof unconfirmedBoard === 'number' && unconfirmedBoard > 0) receipt.push(`${unconfirmedBoard} 条看板任务未确认可暂停`);
+  if (typeof boardPaused === 'number' && boardPaused > 0) {
+    if (!receipt.length && confirmed === 0) receipt.push(noMatch);
+    receipt.push(`${boardPaused} 条看板记录已标为暂停`);
+  }
+  if (receipt.length) return receipt.join(' · ');
+  if (/无法确认|未能终止|取消失败/.test(text)) return '未能确认后台任务已停止，请查看最新状态。';
+
+  const isTarget = (id: string) => memberId ? id === memberId : id !== 'coordinator';
+  const runningBefore = new Set(before.tasks.filter((t) => isTarget(t.memberId) && normalizeTaskState(t.state) === 'working').map((t) => t.id));
+  const changedTasks = after.tasks.filter((t) => runningBefore.has(t.id));
+  const finished = changedTasks.filter((t) => normalizeTaskState(t.state) === 'done').length;
+  if (finished > 0) return finishedNote(finished);
+  if (confirmed === 0 || /未找到[^\n]*(?:运行中|后台|匹配)|(?:没有|无)[^\n]*匹配[^\n]*运行|没有(?:正在)?运行中的?(?:后台)?任务/.test(text)) return noMatch;
+  const paused = changedTasks.filter((t) => normalizeTaskState(t.state) === 'paused').length;
+  const stillWorking = after.tasks.some((t) => isTarget(t.memberId) && normalizeTaskState(t.state) === 'working')
+    || getWorkingMembers(after).some((m) => isTarget(m.id));
+  if (paused) return `看板显示 ${paused} 个任务已暂停，后端未确认进程退出。`;
+  return stillWorking ? '任务仍显示运行中，后端未确认暂停。' : noMatch;
+}
+
+function canMutate(): boolean {
+  return uiState.connected && !uiState.isMutating && !uiState.isSwitchingProject && !uiState.demoMode && !replaySnapshot
+    && Boolean(backendSnapshot.currentProject?.key);
+}
 
 async function callSwarmState(
-  action: 'refresh' | 'clear' | 'archive_errors' | 'cancel_task',
-  options: {
-    silent?: boolean;
-    extraArgs?: Record<string, string | boolean>;
-    noteText?: string;
-  } = {}
+  action: StateAction,
+  options: { silent?: boolean; extraArgs?: Record<string, string | boolean> } = {}
 ): Promise<void> {
+  if (disposed || replaySnapshot) return;
   if (!uiState.connected) {
     if (!options.silent) {
       uiState.errorMessage = '当前处于独立预览模式，未连接到 MCP 宿主服务。';
@@ -280,131 +377,86 @@ async function callSwarmState(
     return;
   }
 
-  if (action === 'refresh') {
-    if (uiState.isRefreshing || uiState.isClearing) return;
+  const refreshing = action === 'refresh';
+  if (refreshing && (uiState.isRefreshing || uiState.isMutating)) return;
+  if (!refreshing && !canMutate()) return;
+  if (!refreshing) invalidateRefresh();
+
+  const seq = ++requestSeq;
+  const request = new AbortController();
+  const before = backendSnapshot;
+  const projectKey = uiState.selectedProjectKey || before.currentProject?.key || null;
+  if (refreshing) {
+    refreshRequest = request;
     uiState.isRefreshing = true;
   } else {
-    if (uiState.isClearing) return;
-    uiState.isClearing = true;
+    mutationRequest = request;
+    uiState.isMutating = true;
   }
-
-  if (!options.silent) {
-    uiState.errorMessage = '';
-    render();
-  }
-
-  const prevFeedCount = backendSnapshot.feed.length;
-  const prevErrorMessage = uiState.errorMessage;
+  const previousError = uiState.errorMessage;
   let shouldRender = !options.silent;
-  let timeoutId: number | null = null;
+  let followLatest = false;
+  if (shouldRender) render();
 
   try {
-    const toolArgs: Record<string, string | boolean> = {
-      action,
-      ...(options.extraArgs || {}),
-    };
-    if (uiState.selectedProjectKey) {
-      toolArgs.project_key = uiState.selectedProjectKey;
-    }
-    const result = await Promise.race([
-      app.callServerTool({
-        name: 'magpie_swarm_state',
-        arguments: toolArgs,
-      }),
-      new Promise<never>((_, reject) => {
-        timeoutId = window.setTimeout(
-          () => reject(new Error(`调用 magpie_swarm_state(${action}) 超时`)),
-          TOOL_CALL_TIMEOUT_MS
-        );
-      }),
-    ]);
+    const result = await app.callServerTool({
+      name: 'magpie_swarm_state',
+      arguments: { action, ...(projectKey ? { project_key: projectKey } : {}), ...options.extraArgs },
+    }, { signal: request.signal, timeout: TOOL_CALL_TIMEOUT_MS });
 
-    if (result?.isError) {
-      const msg =
-        result.content
-          ?.map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
-          .filter(Boolean)
-          .join(' ') || `调用 magpie_swarm_state(${action}) 失败`;
-      uiState.errorMessage = msg;
-      if (msg !== prevErrorMessage) {
-        shouldRender = true;
-      }
-    } else {
-      if (prevErrorMessage) {
-        uiState.errorMessage = '';
-        shouldRender = true;
-      }
-      if (result?.structuredContent) {
-        const nextSnapshot = normalizeSnapshot(result.structuredContent);
-        if (nextSnapshot.currentProject?.key) {
-          uiState.selectedProjectKey = nextSnapshot.currentProject.key;
-        }
-        const nextSig = buildSnapshotSignature(nextSnapshot);
-        backendSnapshot = nextSnapshot;
-        hasReceivedResult = true;
-        if (nextSig !== lastBackendSignature) {
-          lastBackendSignature = nextSig;
-          shouldRender = true;
-        }
-      }
-      if (action === 'clear') {
-        resetTransientFilters(true);
-        uiState.demoMode = false;
-        setStatusNote('已清空记录');
-        shouldRender = true;
-      } else if (action === 'archive_errors') {
-        uiState.demoMode = false;
-        setStatusNote('已收敛历史异常', 1800);
-        shouldRender = true;
-      } else if (action === 'cancel_task') {
-        uiState.demoMode = false;
-        setStatusNote(options.noteText || '已暂停后台任务（可随时续跑）', 2600);
-        shouldRender = true;
-      } else if (!options.silent) {
-        uiState.demoMode = false;
-        setStatusNote('已同步最新状态', 1800);
-        shouldRender = true;
-      }
+    if (seq !== requestSeq || disposed) return;
+    if (result.isError) throw new Error(getToolText(result) || '状态请求失败。');
+    const next = getResultSnapshot(result);
+    if (!next) throw new Error('服务未返回有效的项目快照。');
+    shouldRender = applySnapshot(next, projectKey) || shouldRender;
+    followLatest = before.currentProject?.key === next.currentProject?.key
+      && Boolean(next.feed[0] && next.feed[0].id !== before.feed[0]?.id);
+    if (action === 'clear') {
+      resetTransientFilters(true);
+      setStatusNote('已清空记录');
+    } else if (action === 'archive_errors') {
+      setStatusNote('已归档历史异常', 1800);
+    } else if (action === 'cancel_task') {
+      const memberId = options.extraArgs?.member_id;
+      setStatusNote(getPauseReceipt(result, before, next, typeof memberId === 'string' ? memberId : undefined), 6000);
+    } else if (!options.silent) {
+      uiState.demoMode = false;
+      setStatusNote('已同步最新状态', 1800);
     }
   } catch (err) {
-    if (!options.silent) {
-      uiState.errorMessage = err instanceof Error ? err.message : String(err);
-      shouldRender = true;
-    }
+    if (seq !== requestSeq || disposed) return;
+    uiState.errorMessage = err instanceof Error ? err.message : '状态请求失败。';
+    shouldRender = shouldRender || previousError !== uiState.errorMessage;
   } finally {
-    if (timeoutId !== null) {
-      window.clearTimeout(timeoutId);
+    if (refreshRequest === request) {
+      refreshRequest = null;
+      uiState.isRefreshing = false;
     }
-    uiState.isRefreshing = false;
-    uiState.isClearing = false;
-    if (shouldRender) {
+    if (mutationRequest === request) {
+      mutationRequest = null;
+      uiState.isMutating = false;
+    }
+    if (!disposed && refreshQueued && !uiState.isMutating) {
+      refreshQueued = false;
+      void callSwarmState('refresh');
+    } else if (!disposed && seq === requestSeq && shouldRender) {
       render();
-    }
-    if (
-      uiState.activeTab === 'board' &&
-      uiState.boardFollowLatest &&
-      backendSnapshot.feed.length > prevFeedCount
-    ) {
-      scrollToBoardTop();
+      if (followLatest && uiState.activeTab === 'board' && uiState.boardFollowLatest && window.scrollY < 80) scrollToBoardTop();
     }
   }
 }
 
-function startPolling(): void {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
+function stopPolling(): void {
+  if (pollTimer !== null) window.clearInterval(pollTimer);
+  pollTimer = null;
+}
+
+function startPolling(immediate = false): void {
+  if (disposed || !uiState.connected || !uiState.autoRefresh || uiState.demoMode || replaySnapshot) return;
+  if (pollTimer === null) {
+    pollTimer = window.setInterval(() => void callSwarmState('refresh', { silent: true }), AUTO_REFRESH_INTERVAL_MS);
   }
-  pollTimer = window.setInterval(() => {
-    if (
-      uiState.autoRefresh &&
-      !uiState.demoMode &&
-      uiState.connected &&
-      !uiState.isRefreshing &&
-      !uiState.isClearing
-    ) {
-      void callSwarmState('refresh', { silent: true });
-    }
-  }, AUTO_REFRESH_INTERVAL_MS);
+  if (immediate) void callSwarmState('refresh', { silent: true });
 }
 
 function setupResizeObserver(root: HTMLElement): void {
@@ -429,6 +481,57 @@ function updateZoom(nextZoom: number): void {
   render();
 }
 
+function openConfirmation(action: 'clear' | 'pause-all'): void {
+  if (!canMutate()) return;
+  uiState.confirmation = action;
+  render();
+  document.querySelector<HTMLElement>('[data-action="dismiss-confirmation"]')?.focus({ preventScroll: true });
+}
+
+function dismissConfirmation(): void {
+  const action = uiState.confirmation;
+  if (!action) return;
+  uiState.confirmation = null;
+  render();
+  document.querySelector<HTMLElement>(`[data-action="${action}"]`)?.focus({ preventScroll: true });
+}
+
+async function copyResumeCommand(button: HTMLElement): Promise<void> {
+  const { command, memberId } = button.dataset;
+  if (!command || !memberId) return;
+  const projectKey = backendSnapshot.currentProject?.key;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(command);
+    copied = true;
+  } catch {
+    if (disposed || projectKey !== backendSnapshot.currentProject?.key) return;
+    // 某些 MCP 宿主会禁用 iframe 的 Clipboard API。
+    const input = document.createElement('textarea');
+    input.className = 'clipboard-fallback';
+    input.value = command;
+    document.body.append(input);
+    input.select();
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      // 展开可手动复制的命令。
+    } finally {
+      input.remove();
+      button.focus({ preventScroll: true });
+    }
+  }
+  if (disposed || uiState.isSwitchingProject || projectKey !== backendSnapshot.currentProject?.key) return;
+  uiState.manualCopyMemberId = copied ? null : memberId;
+  setStatusNote(copied ? '已复制续跑命令' : '请选择并手动复制续跑命令。', 4500);
+  render();
+  if (!copied) {
+    const input = document.querySelector<HTMLTextAreaElement>('.resume-command');
+    input?.focus({ preventScroll: true });
+    input?.select();
+  }
+}
+
 function bindEvents(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -436,6 +539,7 @@ function bindEvents(): void {
   setupResizeObserver(root);
 
   root.addEventListener('click', (event) => {
+    if (disposed) return;
     if (draggedDuringPan) {
       draggedDuringPan = false;
       return;
@@ -449,8 +553,10 @@ function bindEvents(): void {
       const nextTab = tabBtn.dataset.tab as TabId | undefined;
       if (nextTab && nextTab !== uiState.activeTab) {
         uiState.activeTab = nextTab;
-        if (nextTab !== 'graph') {
-          stopReplayPlayback();
+        uiState.confirmation = null;
+        if (nextTab !== 'graph' && replaySnapshot) {
+          endReplay();
+          startPolling(true);
         }
         render();
         if (nextTab === 'graph') {
@@ -465,14 +571,23 @@ function bindEvents(): void {
       return;
     }
 
-    const actionEl = target.closest<HTMLElement>('[data-action]');
-    if (!actionEl) return;
+    const actionEl = target.closest<HTMLElement | SVGElement>('[data-action]');
+    if (actionEl) runAction(actionEl);
+  });
 
+  function runAction(actionEl: HTMLElement | SVGElement): void {
     const action = actionEl.dataset.action;
     switch (action) {
       case 'toggle-autorefresh-btn':
-        uiState.autoRefresh = !uiState.autoRefresh;
-        setStatusNote(uiState.autoRefresh ? '已开启实时同步 (1.5s)' : '已暂停实时同步', 1800);
+        if (replaySnapshot) {
+          endReplay();
+          uiState.autoRefresh = true;
+        } else {
+          uiState.autoRefresh = !uiState.autoRefresh;
+        }
+        if (uiState.autoRefresh) startPolling(true);
+        else stopPolling();
+        setStatusNote(uiState.autoRefresh ? '面板自动刷新已开启' : '面板自动刷新已关闭', 1800);
         render();
         break;
       case 'toggle-roster-retired':
@@ -483,41 +598,56 @@ function bindEvents(): void {
         void callSwarmState('archive_errors');
         break;
       case 'pause-member': {
-        const memberId = actionEl.dataset.memberId || '';
-        const roleName = actionEl.dataset.roleName || '';
-        if (memberId || roleName) {
-          const extraArgs: Record<string, string | boolean> = {};
-          if (memberId) extraArgs.member_id = memberId;
-          if (roleName) extraArgs.role_name = roleName;
-          void callSwarmState('cancel_task', {
-            extraArgs,
-            noteText: `已暂停 ${roleName || memberId}（进程已终止，可随时续跑）`,
-          });
+        const memberId = actionEl.dataset.memberId;
+        if (memberId) {
+          uiState.confirmation = null;
+          void callSwarmState('cancel_task', { extraArgs: { member_id: memberId } });
         }
         break;
       }
-      case 'pause-all':
-        void callSwarmState('cancel_task', {
-          extraArgs: { all: true },
-          noteText: '已暂停当前项目全部运行中成员（断点已保留）',
-        });
+      case 'copy-resume':
+        if (actionEl instanceof HTMLElement) void copyResumeCommand(actionEl);
         break;
+      case 'pause-all':
+      case 'clear':
+        openConfirmation(action);
+        break;
+      case 'dismiss-confirmation':
+        dismissConfirmation();
+        break;
+      case 'confirm-mutation': {
+        const confirmed = uiState.confirmation;
+        if (!confirmed || !canMutate()) break;
+        uiState.confirmation = null;
+        if (confirmed === 'clear') void callSwarmState('clear');
+        else if (getWorkingMembers(backendSnapshot).length) void callSwarmState('cancel_task', { extraArgs: { all: true } });
+        else {
+          setStatusNote('未找到运行中任务（可能已结束）');
+          render();
+        }
+        break;
+      }
       case 'refresh':
         void callSwarmState('refresh');
         break;
-      case 'clear':
-        void callSwarmState('clear');
+      case 'dismiss-error':
+        uiState.errorMessage = '';
+        render();
         break;
       case 'toggle-demo':
+        if (uiState.isMutating) break;
         resetTransientFilters(false);
         uiState.graphZoom = 1;
         uiState.demoMode = !uiState.demoMode;
         if (uiState.demoMode) {
+          stopPolling();
+          invalidateRefresh();
           demoSnapshot = createDemoSnapshot();
           uiState.errorMessage = '';
           setStatusNote('已切换至示例布局', 2000);
         } else {
-          setStatusNote('已切回实时状态', 1800);
+          startPolling(true);
+          setStatusNote('已退出示例布局', 1800);
         }
         render();
         break;
@@ -552,6 +682,7 @@ function bindEvents(): void {
       case 'jump-task': {
         const taskId = actionEl.dataset.taskId;
         uiState.activeTab = 'board';
+        uiState.confirmation = null;
         uiState.boardFromFilter = '';
         uiState.boardToFilter = '';
         uiState.boardChipFilter = '';
@@ -582,7 +713,7 @@ function bindEvents(): void {
       case 'toggle-feed-expand': {
         // 拖拽选中文字时不误触折叠/展开
         const sel = typeof window !== 'undefined' ? window.getSelection?.()?.toString() : '';
-        if (sel && sel.length > 0) break;
+        if (sel && sel.length > 0 && document.activeElement !== actionEl) break;
         const msgId = actionEl.dataset.msgId;
         if (msgId) {
           const wasExpanded = uiState.expandedFeedIds.has(msgId);
@@ -644,16 +775,21 @@ function bindEvents(): void {
       case 'inspect-member-graph': {
         const nodeId = actionEl.dataset.nodeId || null;
         uiState.activeTab = 'graph';
+        uiState.confirmation = null;
         uiState.selectedNodeId = nodeId;
         render();
         break;
       }
       case 'replay-start':
+        if (uiState.isMutating) break;
+        beginReplay();
         stopReplayPlayback();
         uiState.replayIdx = 0;
         render();
         break;
       case 'replay-back': {
+        if (uiState.isMutating) break;
+        beginReplay();
         stopReplayPlayback();
         const total = getActiveSnapshot().feed.length;
         const cur = uiState.replayIdx ?? total;
@@ -665,14 +801,14 @@ function bindEvents(): void {
         stopReplayPlayback();
         const total = getActiveSnapshot().feed.length;
         const cur = uiState.replayIdx ?? total;
-        const next = Math.min(total, cur + 1);
-        uiState.replayIdx = next >= total ? null : next;
+        uiState.replayIdx = Math.min(total, cur + 1);
         render();
         break;
       }
       case 'replay-play': {
         const total = getActiveSnapshot().feed.length;
-        if (total === 0) break;
+        if (total === 0 || uiState.isMutating) break;
+        beginReplay();
         if (uiState.replayPlaying) {
           stopReplayPlayback();
           render();
@@ -687,16 +823,18 @@ function bindEvents(): void {
         break;
       }
       case 'replay-live':
-        stopReplayPlayback();
-        uiState.replayIdx = null;
+        endReplay();
+        uiState.autoRefresh = true;
+        startPolling(true);
         render();
         break;
       default:
         break;
     }
-  });
+  }
 
   root.addEventListener('input', (event) => {
+    if (disposed || (event as InputEvent).isComposing) return;
     const target = event.target as HTMLInputElement | null;
     if (!target) return;
     if (target.dataset.action === 'board-search') {
@@ -705,26 +843,30 @@ function bindEvents(): void {
     } else if (target.dataset.action === 'roster-search') {
       uiState.rosterQuery = target.value;
       render();
-    } else if (target.dataset.action === 'replay-seek') {
-      stopReplayPlayback();
-      const total = getActiveSnapshot().feed.length;
-      const val = Number(target.value);
-      uiState.replayIdx = Number.isFinite(val) && val < total ? Math.max(0, val) : null;
-      render();
     }
   });
 
   root.addEventListener('change', (event) => {
+    if (disposed) return;
     const target = event.target as HTMLInputElement | HTMLSelectElement | null;
     if (!target) return;
     switch (target.dataset.action) {
       case 'select-project': {
         const nextKey = target.value || null;
-        if (nextKey !== uiState.selectedProjectKey) {
+        if (nextKey !== (uiState.selectedProjectKey || backendSnapshot.currentProject?.key)) {
           uiState.selectedProjectKey = nextKey;
-          lastBackendSignature = '';
+          uiState.isSwitchingProject = true;
+          uiState.errorMessage = '';
+          setStatusNote('');
           resetTransientFilters(true);
-          void callSwarmState('refresh');
+          invalidateRefresh();
+          startPolling();
+          if (uiState.isMutating) {
+            refreshQueued = true;
+            render();
+          } else {
+            void callSwarmState('refresh');
+          }
         }
         break;
       }
@@ -748,8 +890,20 @@ function bindEvents(): void {
         uiState.graphExpandAll = Boolean((target as HTMLInputElement).checked);
         render();
         break;
+      case 'replay-seek': {
+        if (uiState.isMutating) break;
+        const total = getActiveSnapshot().feed.length;
+        const next = Number(target.value);
+        if (!Number.isFinite(next) || !total || (!replaySnapshot && next >= total)) break;
+        beginReplay();
+        stopReplayPlayback();
+        uiState.replayIdx = Math.max(0, Math.min(total, next));
+        render();
+        break;
+      }
       case 'replay-timing':
         uiState.replayTiming = target.value === 'real' ? 'real' : 'even';
+        if (uiState.replayPlaying) scheduleReplayStep();
         render();
         break;
       case 'replay-speed': {
@@ -810,21 +964,27 @@ function bindEvents(): void {
         }, 0);
       }
     };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
+    const options = { signal: windowEvents.signal };
+    window.addEventListener('pointermove', onMove, options);
+    window.addEventListener('pointerup', onUp, options);
+    window.addEventListener('pointercancel', onUp, options);
   });
 
   root.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    const target = event.target as HTMLElement | null;
-    const actionEl = target?.closest<HTMLElement>(
-      '[data-action="select-node"], [data-action="inspect-member-graph"], [data-action="toggle-feed-expand"]'
-    );
-    if (actionEl) {
+    if (disposed) return;
+    if (event.key === 'Escape' && uiState.confirmation) {
       event.preventDefault();
-      actionEl.click();
+      dismissConfirmation();
+      return;
     }
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const target = event.target as Element | null;
+    const actionEl = target?.closest<HTMLElement | SVGElement>(
+      '[data-action="select-node"], [data-action="toggle-member-detail"], [data-action="toggle-feed-expand"]'
+    );
+    if (!actionEl || actionEl instanceof HTMLButtonElement) return;
+    event.preventDefault();
+    if (!event.repeat) runAction(actionEl);
   });
 
   window.addEventListener('resize', () => {
@@ -832,6 +992,7 @@ function bindEvents(): void {
     snapQueued = true;
     window.requestAnimationFrame(() => {
       snapQueued = false;
+      if (disposed) return;
       const r = document.getElementById('app');
       if (r) snapDogs(r);
       const nextW = measureAvailableWidth();
@@ -840,64 +1001,67 @@ function bindEvents(): void {
         render();
       }
     });
-  });
+  }, { signal: windowEvents.signal });
+}
+
+function teardown(): void {
+  if (disposed) return;
+  disposed = true;
+  stopPolling();
+  setStatusNote('');
+  endReplay();
+  invalidateRefresh();
+  mutationRequest?.abort();
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  windowEvents.abort();
 }
 
 async function init(): Promise<void> {
-  // 严格遵守 MCP App 生命周期：先注册事件处理，再调用 app.connect()
   app.ontoolinput = () => {
-    uiState.isRefreshing = true;
-    render();
+    hostInputSeq = uiState.isRefreshing || uiState.isMutating || replaySnapshot ? null : requestSeq;
   };
 
   app.ontoolresult = (result) => {
-    uiState.isRefreshing = false;
-    if (result?.structuredContent) {
-      backendSnapshot = normalizeSnapshot(result.structuredContent);
-      if (backendSnapshot.currentProject?.key) {
-        uiState.selectedProjectKey = backendSnapshot.currentProject.key;
+    const current = hostInputSeq === requestSeq || (hostInputSeq === null && !hasReceivedResult && !uiState.selectedProjectKey);
+    hostInputSeq = null;
+    if (!current || disposed || uiState.isSwitchingProject || uiState.isMutating || replaySnapshot) return;
+    try {
+      if (result.isError) throw new Error(getToolText(result) || '宿主状态请求失败。');
+      const next = getResultSnapshot(result);
+      if (!next) return;
+      if (uiState.selectedProjectKey && next.currentProject?.key !== uiState.selectedProjectKey) return;
+      if (next.currentProject?.key !== backendSnapshot.currentProject?.key) {
+        resetTransientFilters(true);
+        setStatusNote('');
       }
-      lastBackendSignature = buildSnapshotSignature(backendSnapshot);
-      hasReceivedResult = true;
-      uiState.demoMode = false;
-      uiState.errorMessage = '';
+      invalidateRefresh();
+      applySnapshot(next, uiState.selectedProjectKey);
+      render();
+    } catch (err) {
+      uiState.errorMessage = err instanceof Error ? err.message : '宿主状态请求失败。';
+      render();
     }
-    render();
   };
 
-  app.ontoolcancelled = () => {
-    uiState.isRefreshing = false;
-    render();
+  app.ontoolcancelled = () => { hostInputSeq = null; };
+  app.onhostcontextchanged = (ctx) => { if (!disposed) applyHostContext(ctx); };
+  app.onteardown = () => {
+    teardown();
+    return {};
   };
-
-  app.onhostcontextchanged = (ctx) => {
-    applyHostContext(ctx);
-  };
+  window.addEventListener('beforeunload', teardown, { once: true, signal: windowEvents.signal });
 
   bindEvents();
   render();
 
   try {
-    if (uiState.isStandalone) {
-      const timeoutGuard = new Promise<never>((_, reject) =>
-        window.setTimeout(() => reject(new Error('standalone-preview')), 350)
-      );
-      await Promise.race([app.connect(), timeoutGuard]);
-    } else {
-      await app.connect();
-    }
-
+    await app.connect(undefined, { signal: windowEvents.signal, ...(uiState.isStandalone ? { timeout: 350 } : {}) });
+    if (disposed) return;
     uiState.connected = true;
-    const ctx = app.getHostContext();
-    applyHostContext(ctx);
-    startPolling();
-
-    const caps = app.getHostCapabilities();
-    if (!hasReceivedResult && caps?.serverTools) {
-      void callSwarmState('refresh', { silent: true });
-    } else {
-      render();
-    }
+    applyHostContext(app.getHostContext());
+    render();
+    startPolling(!hasReceivedResult && Boolean(app.getHostCapabilities()?.serverTools));
   } catch {
     uiState.connected = false;
     render();

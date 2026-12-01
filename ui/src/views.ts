@@ -41,8 +41,11 @@ export interface UiViewState {
   connected: boolean;
   isStandalone: boolean;
   isRefreshing: boolean;
-  isClearing: boolean;
+  isMutating: boolean;
+  isSwitchingProject: boolean;
+  confirmation: 'clear' | 'pause-all' | null;
   statusNote: string;
+  manualCopyMemberId: string | null;
   errorMessage: string;
   expandedFeedIds: Set<string>;
   expandedMemberIds: Set<string>;
@@ -105,10 +108,10 @@ function filterVisibleWorkers(
   });
 }
 
-function getTaskIndicatorClass(state?: string): 'running' | 'done' | 'blocked' | 'queued' {
+function getTaskIndicatorClass(state?: string): 'running' | 'done' | 'blocked' | 'queued' | 'paused' {
   const st = normalizeTaskState(state);
   if (st === 'working') return 'running';
-  if (st === 'done') return 'done';
+  if (st === 'done' || st === 'paused') return st;
   if (st === 'error') return 'blocked';
   return 'queued';
 }
@@ -133,32 +136,50 @@ function resolveMemberName(memberId: string, memberMap: Map<string, SwarmMember>
   return getCleanMemberName({ id: memberId, name: memberId });
 }
 
-function getSortedFeedDesc(feed: SwarmFeedItem[]): SwarmFeedItem[] {
-  return [...feed]
-    .map((item, idx) => ({ item, idx, ts: Date.parse(item.at || '') }))
-    .sort((a, b) => {
-      const aValid = !Number.isNaN(a.ts);
-      const bValid = !Number.isNaN(b.ts);
-      if (aValid && bValid && a.ts !== b.ts) {
-        return b.ts - a.ts;
-      }
-      return b.idx - a.idx;
-    })
+export function getChronoFeed(feed: SwarmFeedItem[]): SwarmFeedItem[] {
+  return feed
+    .map((item, idx) => ({ item, idx, ts: Date.parse(item.at) || 0 }))
+    .sort((a, b) => a.ts - b.ts || b.idx - a.idx)
     .map((entry) => entry.item);
 }
 
-function getChronoFeed(feed: SwarmFeedItem[]): SwarmFeedItem[] {
-  return [...feed]
-    .map((item, idx) => ({ item, idx, ts: Date.parse(item.at || '') }))
-    .sort((a, b) => {
-      const aValid = !Number.isNaN(a.ts);
-      const bValid = !Number.isNaN(b.ts);
-      if (aValid && bValid && a.ts !== b.ts) {
-        return a.ts - b.ts;
-      }
-      return a.idx - b.idx;
-    })
-    .map((entry) => entry.item);
+export function getWorkingMembers(snapshot: SwarmSnapshot): SwarmMember[] {
+  return snapshot.members.filter((m) => m.id !== 'coordinator' && normalizeMemberStatus(m.status) === 'working');
+}
+
+function getCurrentActivation(snapshot: SwarmSnapshot) {
+  const cwd = snapshot.currentProject?.cwd;
+  if (!cwd) return undefined;
+  // 盘符和 UNC 路径使用 Windows 分仓语义，保留 POSIX 路径的大小写。
+  const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd);
+  const comparePath = (path: string) => windowsPath ? path.replace(/\//g, '\\').toLowerCase() : path;
+  return snapshot.activations.find((activation) =>
+    activation.active && comparePath(activation.cwd) === comparePath(cwd)
+  );
+}
+
+function getResumeCommand(
+  pausedTask: SwarmTask,
+  member: SwarmMember,
+  memberTasks: SwarmTask[],
+  projectCwd?: string
+): string {
+  const memberSession = member.sessionId?.trim();
+  // 另一条已执行任务可能覆盖成员会话，即使它比当前暂停任务更早派发。
+  const canUseMember = !memberTasks.some((task) => task !== pausedTask && (
+    task.sessionId ? task.sessionId === memberSession : normalizeTaskState(task.state) !== 'pending'
+  ));
+  const sessionId = pausedTask.sessionId ?? (canUseMember ? memberSession : undefined);
+  const memberCwd = canUseMember && (!memberSession || memberSession === sessionId) ? member.cwd?.trim() : '';
+  const cwd = pausedTask.cwd ?? (memberCwd || projectCwd?.trim());
+  if (!cwd || !sessionId) return '';
+  return `claude_resume(${JSON.stringify({
+    session_id: sessionId,
+    cwd,
+    prompt: '请从上次暂停处继续完成剩余工作。',
+    role_name: member.name,
+    async: true,
+  })})`;
 }
 
 function dogTileMarkup(
@@ -202,8 +223,14 @@ function workerChipMarkup(
   )}<span>${escapeHtml(truncateEnd(name, 8))}</span></span>`;
 }
 
-function progressRingSvg(tot: { done: number; working: number; pending: number; error: number }): string {
-  const sum = tot.done + tot.working + tot.pending + tot.error;
+function emptyTaskCounts() {
+  return { done: 0, working: 0, pending: 0, error: 0, paused: 0 };
+}
+
+type TaskCounts = ReturnType<typeof emptyTaskCounts>;
+
+function progressRingSvg(tot: TaskCounts): string {
+  const sum = tot.done + tot.working + tot.pending + tot.error + tot.paused;
   if (sum > 0 && tot.done === sum) {
     return `<span class="o2-ring full" aria-hidden="true">✓</span>`;
   }
@@ -214,7 +241,9 @@ function progressRingSvg(tot: { done: number; working: number; pending: number; 
     [
       ['done', tot.done],
       ['running', tot.working],
-      ['blocked', tot.pending + tot.error],
+      ['blocked', tot.error],
+      ['paused', tot.paused],
+      ['queued', tot.pending],
     ] as const
   )
     .map(([cls, count]) => {
@@ -228,11 +257,12 @@ function progressRingSvg(tot: { done: number; working: number; pending: number; 
   return `<svg class="o2-ring" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" class="trk" stroke-width="2.2"/>${segs}</svg>`;
 }
 
-function miniThreadBar(n: { done: number; working: number; pending: number; error: number }): string {
+function miniThreadBar(n: TaskCounts): string {
   const segs: Array<[string, number]> = [
     ['done', n.done],
     ['running', n.working],
     ['blocked', n.error],
+    ['paused', n.paused],
     ['queued', n.pending],
   ];
   return `<span class="o2-mbar" aria-hidden="true">${segs
@@ -407,8 +437,8 @@ export function renderHeader(snapshot: SwarmSnapshot, state: UiViewState): strin
   // 关系图严格不带数字，成员计数对齐原生 Swarm 仅统计在岗成员
   const tabs: Array<{ id: TabId; label: string; count?: number }> = [
     { id: 'overview', label: '概览' },
-    { id: 'board', label: '看板', count: boardMessagesCount },
-    { id: 'roster', label: '成员', count: activeRosterCount },
+    { id: 'board', label: '看板', count: state.isSwitchingProject ? undefined : boardMessagesCount },
+    { id: 'roster', label: '成员', count: state.isSwitchingProject ? undefined : activeRosterCount },
     { id: 'graph', label: '关系图' },
   ];
 
@@ -420,12 +450,19 @@ export function renderHeader(snapshot: SwarmSnapshot, state: UiViewState): strin
   } else if (!state.connected) {
     liveClass = 'live muted';
     liveLabel = state.isStandalone ? '预览' : '等待';
+  } else if (state.replayIdx !== null) {
+    liveClass = 'live stale';
+    liveLabel = '回放';
   } else if (!state.autoRefresh) {
     liveClass = 'live stale';
-    liveLabel = '暂停';
+    liveLabel = '停刷';
+  } else if (state.errorMessage) {
+    liveClass = 'live stale';
+    liveLabel = '未同步';
   }
 
-  const syncTitle = snapshot.updatedAt ? `最近同步 ${formatTime(snapshot.updatedAt)}` : '自动实时更新';
+  const syncTitle = '仅暂停/恢复面板自动刷新，不影响后台成员运行';
+  const mutationDisabled = state.isMutating || state.isSwitchingProject || state.replayIdx !== null || state.demoMode;
   const projects = snapshot.projects || [];
   const currentProjKey = state.selectedProjectKey || snapshot.currentProject?.key || projects[0]?.key || '';
   const currentProj =
@@ -459,18 +496,18 @@ export function renderHeader(snapshot: SwarmSnapshot, state: UiViewState): strin
     <header class="header">
       <div class="header-row">
         <h1 class="swarm-title">Magpie Swarm</h1>
-        <button type="button" class="${liveClass}" data-action="toggle-autorefresh-btn" title="${escapeHtml(syncTitle)}（点击切换自动刷新）" aria-pressed="${state.autoRefresh}">
+        <button type="button" class="${liveClass}" data-action="toggle-autorefresh-btn" title="${syncTitle}" aria-label="面板自动刷新" aria-pressed="${state.autoRefresh && state.replayIdx === null}">
           <span class="live-dot" aria-hidden="true"></span>
           <span class="live-label">${escapeHtml(liveLabel)}</span>
         </button>
         <div class="header-icons">
-          <button type="button" class="icon-btn sm" data-action="refresh" ${state.isRefreshing ? 'disabled' : ''} title="手动刷新状态" aria-label="手动刷新状态">
+          <button type="button" class="icon-btn sm" data-action="refresh" ${state.isRefreshing || state.isMutating || state.replayIdx !== null ? 'disabled' : ''} title="手动刷新状态" aria-label="手动刷新状态">
             <svg class="icon ${state.isRefreshing ? 'spin-inline' : ''}" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 2.5v2.6h-2.6"/></svg>
           </button>
-          <button type="button" class="icon-btn sm ${state.demoMode ? 'is-on' : ''}" data-action="toggle-demo" title="${state.demoMode ? '退出示例预览' : '预览示例布局'}" aria-label="${state.demoMode ? '退出示例预览' : '预览示例布局'}" aria-pressed="${state.demoMode}">
+          <button type="button" class="icon-btn sm ${state.demoMode ? 'is-on' : ''}" data-action="toggle-demo" ${state.isMutating ? 'disabled' : ''} title="${state.demoMode ? '退出示例预览' : '预览示例布局'}" aria-label="${state.demoMode ? '退出示例预览' : '预览示例布局'}" aria-pressed="${state.demoMode}">
             <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4Z"/><circle cx="8" cy="8" r="1.7"/></svg>
           </button>
-          <button type="button" class="icon-btn sm danger" data-action="clear" ${state.isClearing ? 'disabled' : ''} title="清空当前项目记录" aria-label="清空当前项目记录">
+          <button type="button" class="icon-btn sm danger" data-action="clear" ${mutationDisabled || !snapshot.currentProject?.key ? 'disabled' : ''} title="清空当前项目记录" aria-label="清空当前项目记录" aria-expanded="${state.confirmation === 'clear'}">
             <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.2 4.5V3.2h3.6v1.3M5.2 4.5l.5 8.2h4.6l.5-8.2"/></svg>
           </button>
         </div>
@@ -481,11 +518,15 @@ export function renderHeader(snapshot: SwarmSnapshot, state: UiViewState): strin
       ${
         state.statusNote || state.errorMessage
           ? `<div class="header-substatus">
-              ${state.statusNote ? `<span class="status-note">${escapeHtml(state.statusNote)}</span>` : ''}
-              ${state.errorMessage ? `<span class="status-error" role="alert">${escapeHtml(state.errorMessage)}</span>` : ''}
+              ${state.statusNote ? `<span class="status-note" role="status">${escapeHtml(state.statusNote)}</span>` : ''}
+              ${state.errorMessage ? `<div class="status-error-row"><span class="status-error" role="alert">${escapeHtml(state.errorMessage)}</span><div class="status-actions">
+                <button type="button" class="ghost-btn sm" data-action="refresh" ${state.isRefreshing || state.isMutating || state.replayIdx !== null ? 'disabled' : ''}>重试</button>
+                <button type="button" class="ghost-btn sm" data-action="dismiss-error">关闭</button>
+              </div></div>` : ''}
             </div>`
           : ''
       }
+      ${state.confirmation === 'clear' ? renderConfirmation(snapshot, 'clear') : ''}
 
       <nav class="tabs" role="tablist" aria-label="Swarm 视图">
         ${tabs
@@ -499,6 +540,23 @@ export function renderHeader(snapshot: SwarmSnapshot, state: UiViewState): strin
       </nav>
     </header>
   `;
+}
+
+function renderConfirmation(snapshot: SwarmSnapshot, action: 'clear' | 'pause-all'): string {
+  const clearing = action === 'clear';
+  const workingCount = getWorkingMembers(snapshot).length;
+  return `<div class="confirm-bar" role="group" aria-labelledby="confirm-title">
+    <p id="confirm-title"><b>${clearing ? '清空当前项目记录？' : '暂停当前项目全部成员？'}</b></p>
+    <p>${clearing
+      ? `将清空 ${snapshot.feed.length} 条动态和 ${snapshot.tasks.length} 个任务，操作无法撤销。`
+      : `将立即终止 ${workingCount} 位正在运行的成员的后台进程，并保留可用断点。`}</p>
+    ${clearing && (workingCount || snapshot.members.some((m) => normalizeMemberStatus(m.status) === 'working'))
+      ? '<p class="confirm-warning"><strong>清空不会停止正在运行的后台进程。</strong></p>' : ''}
+    <div class="status-actions">
+      <button type="button" class="ghost-btn sm" data-action="dismiss-confirmation">取消</button>
+      <button type="button" class="ghost-btn sm confirm-submit" data-action="confirm-mutation" ${!clearing && !workingCount ? 'disabled' : ''}>${clearing ? '确认清空' : '确认暂停'}</button>
+    </div>
+  </div>`;
 }
 
 function renderOnboardingEmpty(state: UiViewState): string {
@@ -532,12 +590,12 @@ function renderOnboardingEmpty(state: UiViewState): string {
   return `
     <section class="o2-onb">
       <div class="o2-onb-stage" aria-hidden="true">
-        <svg class="o2-onb-paths" viewBox="0 0 320 156" width="320" height="156">
+        <svg class="o2-onb-paths" viewBox="0 0 320 156" width="100%" height="156" preserveAspectRatio="none">
           <g class="o2-onb-lines">${paths}</g>
           ${dots}
         </svg>
-        ${dogBadge(coord, 'o2-onb-q', 'left:24px;top:54px')}
-        ${placeholders.map((m, i) => dogBadge(m, `o2-onb-w s${i}`, `left:236px;top:${Y[i] - 24}px`)).join('')}
+        ${dogBadge(coord, 'o2-onb-q', 'left:calc(15.625% - 26px);top:54px')}
+        ${placeholders.map((m, i) => dogBadge(m, `o2-onb-w s${i}`, `left:calc(81.875% - 26px);top:${Y[i] - 24}px`)).join('')}
       </div>
       <h2 class="o2-onb-h">等待小狗小队出发</h2>
       <ol class="o2-onb-steps">
@@ -561,20 +619,18 @@ function renderOverview(
   state: UiViewState,
   memberMap: Map<string, SwarmMember>
 ): string {
+  const activation = getCurrentActivation(snapshot);
   const isEmpty = !state.demoMode && isSnapshotEmpty(snapshot);
-  if (isEmpty) {
-    return `<div class="o2">${renderOnboardingEmpty(state)}</div>`;
-  }
-
   const filterWho = state.overviewMemberFilter;
   const visibleTasks = filterWho
     ? snapshot.tasks.filter((t) => t.memberId === filterWho)
     : snapshot.tasks;
 
-  const tot = { done: 0, working: 0, pending: 0, error: 0 };
+  const tot = emptyTaskCounts();
   const runningTasks: SwarmTask[] = [];
   const doneTasks: SwarmTask[] = [];
   const pendingTasks: SwarmTask[] = [];
+  const pausedTasks: SwarmTask[] = [];
 
   for (const task of visibleTasks) {
     const st = normalizeTaskState(task.state);
@@ -583,12 +639,14 @@ function renderOverview(
       runningTasks.push(task);
     } else if (st === 'done') {
       doneTasks.push(task);
+    } else if (st === 'paused') {
+      pausedTasks.push(task);
     } else {
       pendingTasks.push(task);
     }
   }
 
-  const activeProjects = snapshot.activations.filter((a) => a.active);
+  const modeLabel = activation?.mode === 'heavy-swarm' ? '重型模式' : activation?.mode === 'default' ? '默认模式' : activation?.mode;
   const goalTitle = snapshot.goal.title || 'Magpie 跨 Harness 多模型协同';
   const goalLine =
     snapshot.goal.line ||
@@ -599,8 +657,8 @@ function renderOverview(
       <div class="o2-goal-top">
         <div class="o2-glbl">GOAL</div>
         ${
-          activeProjects.length > 0
-            ? `<span class="o2-act-chip" title="${escapeHtml(activeProjects[0].cwd)}">已激活 · ${escapeHtml(activeProjects[0].mode)}</span>`
+          activation
+            ? `<span class="o2-act-chip" title="${escapeHtml(activation.cwd)}">已激活 · ${escapeHtml(modeLabel)}</span>`
             : ''
         }
       </div>
@@ -608,6 +666,8 @@ function renderOverview(
       <p>${escapeHtml(goalLine)}</p>
     </section>
   `;
+
+  if (isEmpty) return `<div class="o2">${activation ? goalHtml : ''}${renderOnboardingEmpty(state)}</div>`;
 
   const runningOpen = state.runningExpanded;
   const runningHtml = runningTasks.length
@@ -652,12 +712,26 @@ function renderOverview(
     `
     : '';
 
-  const totalCount = tot.done + tot.working + tot.pending + tot.error;
+  const totalCount = visibleTasks.length;
   const openProg = state.progressExpanded;
   const chips: string[] = [];
   if (tot.error > 0) chips.push(`<span class="o2-pchip bad"><i></i>${tot.error} 异常</span>`);
   if (tot.working > 0) chips.push(`<span class="o2-pchip info"><i></i>${tot.working} 进行中</span>`);
-  if (tot.pending > 0) chips.push(`<span class="o2-pchip warn"><i></i>${tot.pending} 待办</span>`);
+  if (tot.paused > 0) chips.push(`<span class="o2-pchip paused"><i aria-hidden="true"></i>${tot.paused} 已暂停</span>`);
+  if (tot.pending > 0) chips.push(`<span class="o2-pchip"><i></i>${tot.pending} 待办</span>`);
+
+  const renderOpenTasks = (tasks: SwarmTask[], label: string, kind: 'queued' | 'paused') => tasks.length
+    ? `<div class="o2-queuedsub">
+        <div class="o2-qhdr">${label} · ${tasks.length}</div>
+        <ul class="o2-donelist">
+          ${tasks.slice(0, 6).map((task) => `<li>
+            <span class="o2-ti ${kind}" aria-hidden="true"></span>
+            <div class="o2-donem"><b>${escapeHtml(task.title)}</b></div>
+            ${workerChipMarkup(task.memberId, memberMap, task.state)}
+          </li>`).join('')}
+        </ul>
+      </div>`
+    : '';
 
   const progHtml = `
     <section class="o2-prog ${openProg ? 'open' : ''}">
@@ -689,26 +763,8 @@ function renderOverview(
                     </ul>`
                   : '<p class="o2-doneempty">暂无已完成任务。</p>'
               }
-              ${
-                pendingTasks.length
-                  ? `<div class="o2-queuedsub">
-                      <div class="o2-qhdr">待办队列 · ${pendingTasks.length}</div>
-                      <ul class="o2-donelist queued">
-                        ${pendingTasks
-                          .slice(0, 6)
-                          .map(
-                            (task) => `
-                          <li>
-                            <span class="o2-ti queued" aria-label="待办"></span>
-                            <div class="o2-donem"><b>${escapeHtml(task.title)}</b></div>
-                            ${workerChipMarkup(task.memberId, memberMap, task.state)}
-                          </li>`
-                          )
-                          .join('')}
-                      </ul>
-                    </div>`
-                  : ''
-              }
+              ${renderOpenTasks(pausedTasks, '已暂停', 'paused')}
+              ${renderOpenTasks(pendingTasks, '待办队列', 'queued')}
             </div>`
           : ''
       }
@@ -740,29 +796,14 @@ function renderOverview(
     });
   }
 
-  const threadStats = { running: 0, stuck: 0, planned: 0, done: 0 };
+  const threadLabels = { stuck: '阻塞', running: '进行中', paused: '已暂停', planned: '待开始', done: '已完成' };
+  const threadStats = { running: 0, stuck: 0, paused: 0, planned: 0, done: 0 };
   const threadEntries = threadList.map(({ thread, linked }) => {
-    const n = { done: 0, working: 0, pending: 0, error: 0 };
+    const n = emptyTaskCounts();
     for (const t of linked) n[normalizeTaskState(t.state)]++;
-    const thState: 'stuck' | 'running' | 'planned' | 'done' = n.error
-      ? 'stuck'
-      : n.working
-        ? 'running'
-        : n.pending && !n.done
-          ? 'planned'
-          : n.pending
-            ? 'running'
-            : 'done';
+    const thState = n.error ? 'stuck' : n.working ? 'running' : n.paused ? 'paused' : n.pending ? 'planned' : 'done';
     threadStats[thState] += 1;
-    const thStateLabel = n.error
-      ? '阻塞'
-      : n.working
-        ? '进行中'
-        : n.pending && !n.done
-          ? '待开始'
-          : n.pending
-            ? '进行中'
-            : '已完成';
+    const thStateLabel = threadLabels[thState];
     return { thread, linked, n, thState, thStateLabel };
   });
 
@@ -770,6 +811,7 @@ function renderOverview(
   const threadSummaryChips = [
     threadStats.stuck > 0 ? `<span class="o2-pchip bad"><i></i>${threadStats.stuck} 阻塞</span>` : '',
     threadStats.running > 0 ? `<span class="o2-pchip info"><i></i>${threadStats.running} 进行中</span>` : '',
+    threadStats.paused > 0 ? `<span class="o2-pchip paused"><i aria-hidden="true"></i>${threadStats.paused} 已暂停</span>` : '',
     threadStats.done > 0 && !threadsSectionOpen
       ? `<span class="o2-pchip"><i></i>${threadStats.done} 已完成</span>`
       : '',
@@ -828,8 +870,9 @@ function renderOverview(
                                   const tiCls = getTaskIndicatorClass(task.state);
                                   return `
                                     <li class="${st === 'done' ? 'done' : ''}">
-                                      <span class="o2-ti ${tiCls}">${st === 'done' ? '✓' : ''}</span>
+                                      <span class="o2-ti ${tiCls}" aria-hidden="true">${st === 'done' ? '✓' : ''}</span>
                                       <button type="button" class="o2-tt-btn" data-action="jump-task" data-task-id="${escapeHtml(task.id)}">${escapeHtml(task.title)}</button>
+                                      ${st === 'paused' ? '<span class="o2-mstat paused">已暂停</span>' : ''}
                                       ${workerChipMarkup(task.memberId, memberMap, task.state)}
                                     </li>
                                   `;
@@ -882,7 +925,7 @@ function renderOverview(
                   const dotCls = st === 'working' ? 'working' : st === 'error' ? 'needs_you' : '';
                   const cleanName = getCleanMemberName(m);
                   return `
-                    <button type="button" class="o2-m ${dotCls} ${filterWho === m.id ? 'on' : ''}" data-action="filter-overview-member" data-member-id="${escapeHtml(m.id)}" title="${escapeHtml(cleanName)} (${escapeHtml(m.model)})">
+                    <button type="button" class="o2-m ${dotCls} ${filterWho === m.id ? 'on' : ''}" data-action="filter-overview-member" data-member-id="${escapeHtml(m.id)}" aria-label="${escapeHtml(cleanName)}" title="${escapeHtml(cleanName)} (${escapeHtml(m.model)})">
                       ${dogTileMarkup(m, 'sm')}
                       <i class="o2-st" aria-hidden="true"></i>
                       <span>${escapeHtml(cleanName)}</span>
@@ -912,11 +955,6 @@ function renderBoard(
   state: UiViewState,
   memberMap: Map<string, SwarmMember>
 ): string {
-  const isEmpty = !state.demoMode && isSnapshotEmpty(snapshot);
-  if (isEmpty) {
-    return `<div class="o2">${renderOnboardingEmpty(state)}</div>`;
-  }
-
   const allMessages = buildBoardMessages(snapshot, memberMap);
 
   // 统计每个成员参与的消息数
@@ -942,7 +980,7 @@ function renderBoard(
       if (query) {
         const fromName = resolveMemberName(msg.from, memberMap);
         const toName = resolveMemberName(msg.to, memberMap);
-        const hay = `${msg.bodyText} ${msg.toolTag || ''} ${msg.model} ${fromName} ${toName} #${msg.seq}`.toLowerCase();
+        const hay = `${msg.bodyText} ${msg.detailText || ''} ${msg.toolTag || ''} ${msg.model} ${fromName} ${toName} #${msg.seq}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
@@ -1016,12 +1054,12 @@ function renderBoard(
       }
     </div>
 
-    <div id="feed" class="feed board-feed" aria-live="polite">
+    <div id="feed" class="feed board-feed ${filteredMessages.length ? 'has-jump' : ''}">
       ${
         filteredMessages.length === 0
           ? `<div class="feed-empty">
-              <div class="feed-empty-title">没有匹配的消息记录</div>
-              ${hasActiveFilter || query ? '<button type="button" class="ghost-btn sm" data-action="reset-board-filters">清除筛选条件</button>' : ''}
+              <div class="feed-empty-title">${allMessages.length ? '无匹配筛选结果' : '暂无动态'}</div>
+              ${allMessages.length && (hasActiveFilter || query) ? '<button type="button" class="ghost-btn sm" data-action="reset-board-filters">清除筛选条件</button>' : ''}
             </div>`
           : filteredMessages
               .map((msg) => {
@@ -1038,7 +1076,7 @@ function renderBoard(
                 const hasMoreText =
                   fullText.length > 140 ||
                   fullText.split('\n').length > 4 ||
-                  Boolean(msg.detailText && msg.detailText.length > msg.bodyText.length);
+                  Boolean(msg.detailText && msg.detailText !== msg.bodyText);
                 const isExpandable = hasMoreText || Boolean(msg.metaLine);
                 const stateBadge = msg.taskState
                   ? `<span class="badge msg-state-${normalizeTaskState(msg.taskState)}">${escapeHtml(formatTaskStateLabel(msg.taskState))}${msg.durationMs !== undefined ? ` · ${escapeHtml(formatDuration(msg.durationMs))}` : ''}</span>`
@@ -1130,60 +1168,51 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
     (m) => m.id === 'coordinator' || m.harness.toLowerCase() === 'antigravity'
   );
   const workers = snapshot.members.filter((m) => m.id !== coord?.id);
-  const retiredWorkers = workers.filter((m) => isRetiredOrStaleIssue(m, snapshot) && matches(m));
-  const liveWorkers = workers.filter((m) => !isRetiredOrStaleIssue(m, snapshot));
-  const isActiveMember = (m: SwarmMember) => getMemberRosterKind(m.status) !== 'idle';
-  const activeWorkers = liveWorkers.filter((m) => isActiveMember(m) && matches(m));
-  const idleWorkers = liveWorkers.filter((m) => !isActiveMember(m) && matches(m));
+  const tasksByMember = new Map<string, SwarmTask[]>();
+  const orderedTasks = [...snapshot.tasks].sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0));
+  for (const task of orderedTasks) {
+    const tasks = tasksByMember.get(task.memberId) ?? [];
+    tasks.push(task);
+    tasksByMember.set(task.memberId, tasks);
+  }
+  const getRosterKind = (m: SwarmMember) => {
+    const kind = getMemberRosterKind(m.status);
+    const latestTask = tasksByMember.get(m.id)?.[0];
+    return kind !== 'working' && normalizeTaskState(latestTask?.state) === 'paused' ? 'paused' : kind;
+  };
+  const isRetired = (m: SwarmMember) => m.archived || (getRosterKind(m) !== 'paused' && isRetiredOrStaleIssue(m, snapshot));
+  const retiredWorkers = workers.filter((m) => isRetired(m) && matches(m));
+  const liveWorkers = workers.filter((m) => !isRetired(m) && matches(m));
+  const pausedWorkers = liveWorkers.filter((m) => getRosterKind(m) === 'paused');
+  const activeWorkers = liveWorkers.filter((m) => getRosterKind(m) !== 'idle' && getRosterKind(m) !== 'paused');
+  const idleWorkers = liveWorkers.filter((m) => getRosterKind(m) === 'idle');
   const hasCurrentIssues = activeWorkers.some((m) => {
     const k = getMemberRosterKind(m.status);
     return k === 'error' || k === 'blocked';
   });
-  const runningTaskCount = snapshot.tasks.filter((t) => normalizeTaskState(t.state) === 'working').length;
-  const hasAnyWorkingMember = workers.some((w) => getMemberRosterKind(w.status) === 'working');
+  const hasAnyWorkingMember = getWorkingMembers(snapshot).length > 0;
+  const mutationDisabled = state.isMutating || state.demoMode || !snapshot.currentProject?.key;
 
   const renderMemberRow = (m: SwarmMember, retired = false) => {
     const isCoord = m.id === coord?.id;
-    const rawKind = getMemberRosterKind(m.status);
-    // 协调者与每只成员均严格跟随自身实际状态，不再因其他成员工作而联动伪装 working
+    const rawKind = getRosterKind(m);
     const kind = retired ? 'idle' : rawKind;
-    const isActive = !retired && kind !== 'idle';
+    const isPaused = kind === 'paused';
     const cleanName = getCleanMemberName(m);
     const sp = resolveDogSpec(m.id, cleanName, m.model, m.harness);
-    const dotCls =
-      kind === 'working'
-        ? 'working'
-        : kind === 'error'
-          ? 'needs_you'
-          : kind === 'blocked'
-            ? 'blocked'
-            : '';
-    const statLabel = retired
-      ? rawKind === 'error'
-        ? '历史异常'
-        : '已归档'
-      : kind === 'working'
-        ? '工作中'
-        : kind === 'error'
-          ? '异常'
-          : kind === 'blocked'
-            ? '阻塞'
-            : '';
-    const statCls = retired
-      ? ''
-      : kind === 'working'
-        ? 'info'
-        : kind === 'error'
-          ? 'bad'
-          : kind === 'blocked'
-            ? 'warn'
-            : '';
+    const dotCls = kind === 'error' ? 'needs_you' : kind === 'idle' ? '' : kind;
+    const labels = { working: '工作中', error: '异常', blocked: '阻塞', paused: '已暂停', idle: '' };
+    const classes = { working: 'info', error: 'bad', blocked: 'warn', paused: 'paused', idle: '' };
+    const statLabel = retired ? (rawKind === 'error' ? '历史异常' : '已归档') : labels[kind];
+    const statCls = classes[kind];
 
-    const memberTasks = snapshot.tasks
-      .filter((t) => t.memberId === m.id)
-      .sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''));
-    const workingTask = memberTasks.find((t) => normalizeTaskState(t.state) === 'working');
-    const latestTask = workingTask || memberTasks[0];
+    const memberTasks = tasksByMember.get(m.id) ?? [];
+    const latestTask = kind === 'working'
+      ? memberTasks.find((task) => normalizeTaskState(task.state) === 'working') || memberTasks[0]
+      : memberTasks[0];
+    const todoList = m.todos ?? [];
+    const pausedTask = isPaused ? latestTask : undefined;
+    const resumeCommand = pausedTask ? getResumeCommand(pausedTask, m, memberTasks, snapshot.currentProject?.cwd) : '';
 
     const roleSubtitle = m.role && m.role !== cleanName ? m.role : isCoord ? '总控协调' : '协同节点';
     const liveActivity = !retired && kind === 'working' ? (m.activity || '').trim() : '';
@@ -1194,9 +1223,14 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
       typeof m.stepIndex === 'number' &&
       m.stepIndex > 0;
     const stepPrefix = hasTodoSteps ? `步骤 ${m.stepIndex}/${m.stepTotal} · ` : '';
+    const pausedTodoIndex = todoList.findIndex((todo) => todo.status === 'in_progress');
+    const pausedStep = pausedTodoIndex >= 0 ? todoList[pausedTodoIndex].text : todoList[(m.stepIndex ?? 0) - 1]?.text;
+    const pausedPosition = hasTodoSteps ? `停在步骤 ${m.stepIndex}/${m.stepTotal}`
+      : pausedTodoIndex >= 0 ? `停在第 ${pausedTodoIndex + 1} 步` : '未记录暂停步骤';
+    const pausedActivity = pausedStep ? `${pausedPosition} · ${pausedStep}` : pausedPosition;
     const todoTooltip =
-      hasTodoSteps && Array.isArray(m.todos) && m.todos.length > 0
-        ? m.todos
+      hasTodoSteps && todoList.length > 0
+        ? todoList
             .map((t, i) => {
               const icon = t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▶' : '○';
               return `${icon} ${i + 1}. ${t.text}`;
@@ -1212,6 +1246,7 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
         ? liveActivity
           ? `${stepPrefix}${liveActivity}`
           : `正在执行 · ${latestTask?.title || roleSubtitle}`
+        : isPaused ? pausedActivity
         : !retired && (kind === 'error' || kind === 'blocked')
           ? `${kind === 'blocked' ? '等待阻塞' : '执行异常'} · ${latestTask?.summary || latestTask?.title || roleSubtitle}`
           : latestTask
@@ -1228,7 +1263,6 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
     }
 
     const expanded = state.expandedMemberIds.has(m.id);
-    const todoList = Array.isArray(m.todos) ? m.todos.filter((t) => t && t.text) : [];
 
     let detailDrawerHtml = '';
     if (expanded) {
@@ -1236,7 +1270,7 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
         todoList.length > 0
           ? `<div class="o2-md-sec">
               <div class="o2-md-hdr">工作步骤${hasTodoSteps ? ` <em>${m.stepIndex}/${m.stepTotal}</em>` : ''}</div>
-              <ol class="o2-md-steps">
+              <ol class="o2-md-steps ${todoList.length > 8 ? 'scrollable' : ''}" data-member-id="${escapeHtml(m.id)}" ${todoList.length > 8 ? 'tabindex="0" aria-label="工作步骤"' : ''}>
                 ${todoList
                   .map((t, i) => {
                     const st =
@@ -1253,11 +1287,12 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
             </div>`
           : '';
 
+      const taskRecord = latestTask ? `${latestTask.title}${latestTask.summary ? `\n${latestTask.summary}` : ''}` : '';
       const fullActivityText = isCoord
         ? kind === 'working'
           ? liveActivity || '正在思考与协调调度...'
           : '负责任务拆解与跨 Harness 调度'
-        : liveActivity || (latestTask ? `${latestTask.title}${latestTask.summary ? `\n${latestTask.summary}` : ''}` : '');
+        : isPaused ? `${pausedActivity}\n${taskRecord}`.trim() : liveActivity || taskRecord;
 
       const showActivityBlock =
         Boolean(fullActivityText) &&
@@ -1265,7 +1300,7 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
 
       const activityBlock = showActivityBlock
         ? `<div class="o2-md-sec">
-            <div class="o2-md-hdr">${kind === 'working' ? '当前工作内容' : '最近工作记录'}</div>
+            <div class="o2-md-hdr">${isPaused ? '暂停断点' : kind === 'working' ? '当前工作内容' : '最近工作记录'}</div>
             <p class="o2-md-text">${escapeHtml(fullActivityText)}</p>
           </div>`
         : '';
@@ -1281,7 +1316,7 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
                     const tst = normalizeTaskState(task.state);
                     const dur = formatDuration(task.durationMs);
                     return `<li class="o2-md-tli ${tst}">
-                      <span class="o2-thd ${tst === 'error' ? 'stuck' : tst === 'working' ? 'running' : tst === 'done' ? 'done' : ''}" aria-hidden="true"></span>
+                      <span class="o2-ti ${getTaskIndicatorClass(task.state)}" aria-hidden="true">${tst === 'done' ? '✓' : ''}</span>
                       <span class="o2-md-ttitle">${escapeHtml(task.title)}</span>
                       <span class="o2-md-tmeta">${escapeHtml(formatTaskStateLabel(task.state))}${dur ? ` · ${escapeHtml(dur)}` : ''}</span>
                     </li>`;
@@ -1306,12 +1341,12 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
           ${activityBlock}
           ${tasksBlock}
           ${metaFoot}
+          ${resumeCommand && state.manualCopyMemberId === m.id
+            ? `<textarea class="resume-command" data-member-id="${escapeHtml(m.id)}" aria-label="续跑命令" rows="3" readonly>${escapeHtml(resumeCommand)}</textarea>` : ''}
           <div class="o2-md-foot">
-            ${
-              !isCoord && !retired && kind === 'working'
-                ? `<button type="button" class="o2-mpause" data-action="pause-member" data-member-id="${escapeHtml(m.id)}" data-role-name="${escapeHtml(cleanName)}" title="安全终止该成员后台进程并保留断点，随时可续跑" ${state.isClearing ? 'disabled' : ''}>暂停任务</button>`
-                : ''
-            }
+            ${resumeCommand
+              ? `<button type="button" class="o2-mpause" data-action="copy-resume" data-member-id="${escapeHtml(m.id)}" data-command="${escapeHtml(resumeCommand)}">复制续跑命令</button>`
+              : isPaused ? '<span class="o2-md-hdr">缺少可确认的任务会话 ID 或工作目录，无法生成续跑命令。</span>' : ''}
             <button type="button" class="o2-md-link" data-action="inspect-member-graph" data-node-id="${escapeHtml(m.id)}">在关系图中定位 →</button>
           </div>
         </div>
@@ -1322,18 +1357,13 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
 
     return `
       <article class="o2-mrow dogs ${kind} ${retired ? 'retired' : ''} ${isCoord ? 'coord' : ''} ${expanded ? 'is-expanded' : ''}">
-        <div
-          class="o2-mrow-main"
-          data-action="toggle-member-detail"
-          data-member-id="${escapeHtml(m.id)}"
-          role="button"
-          tabindex="0"
-          aria-expanded="${expanded}"
-          title="${expanded ? '点击收起详细信息' : '点击展开完整工作步骤与详情'}"
-        >
+        <div class="o2-mrow-main">
+          <button type="button" class="o2-detail-toggle" data-action="toggle-member-detail"
+            data-member-id="${escapeHtml(m.id)}" aria-expanded="${expanded}"
+            aria-label="${escapeHtml(`${expanded ? '收起' : '展开'}${cleanName}的详情${statLabel ? ` · ${statLabel}` : ''}`)}"></button>
           <span class="o2-mav dog" style="${dogTileBgStyle(sp)}" aria-hidden="true">
             ${dogSpriteMarkup(m.id, retired ? 'idle' : normalizeDogState(kind), cleanName, m.model, m.harness)}
-            ${isActive && dotCls ? `<i class="o2-mavd ${dotCls}" aria-hidden="true"></i>` : ''}
+            ${dotCls ? `<i class="o2-mavd ${dotCls}" aria-hidden="true"></i>` : ''}
           </span>
           <div class="o2-mcol">
             <header class="o2-mhead">
@@ -1343,7 +1373,7 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
               <span class="o2-mright">
                 ${
                   canInlinePause
-                    ? `<button type="button" class="o2-mpause" data-action="pause-member" data-member-id="${escapeHtml(m.id)}" data-role-name="${escapeHtml(cleanName)}" title="暂停并终止后台进程（保留断点，可随时续跑）" ${state.isClearing ? 'disabled' : ''}>暂停</button>`
+                    ? `<button type="button" class="o2-mpause inline" data-action="pause-member" data-member-id="${escapeHtml(m.id)}" aria-label="暂停${escapeHtml(cleanName)}的任务" title="暂停并终止该成员的后台进程" ${mutationDisabled ? 'disabled' : ''}>暂停</button>`
                     : ''
                 }
                 ${statLabel ? `<span class="o2-mstat ${statCls}">${statLabel}</span>` : ''}
@@ -1381,29 +1411,21 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
     </div>
   `;
 
-  const groupBlock = (label: string, list: SwarmMember[], extraAction = '') =>
+  const groupBlock = (label: string, list: SwarmMember[]) =>
     list.length
-      ? `<section class="o2-mgroup"><h3 class="o2-msec"><span>${escapeHtml(label)}</span><em>${list.length}</em>${extraAction}</h3><div class="o2-mlist">${list.map((m) => renderMemberRow(m, false)).join('')}</div></section>`
+      ? `<section class="o2-mgroup"><h3 class="o2-msec"><span>${escapeHtml(label)}</span><em>${list.length}</em></h3><div class="o2-mlist">${list.map((m) => renderMemberRow(m, false)).join('')}</div></section>`
       : '';
 
-  const hasWorkingWorkers = activeWorkers.some(
-    (m) => getMemberRosterKind(m.status) === 'working'
-  );
-  const activeGroupActions = [
-    hasWorkingWorkers
-      ? `<button type="button" class="o2-msec-act warn" data-action="pause-all" title="暂停当前项目全部运行中的后台成员（保留断点可续跑）" ${state.isClearing ? 'disabled' : ''}>全部暂停</button>`
+  const groupActions = [
+    hasAnyWorkingMember
+      ? `<button type="button" class="o2-msec-act warn" data-action="pause-all" ${mutationDisabled ? 'disabled' : ''} aria-expanded="${state.confirmation === 'pause-all'}">全部暂停</button>`
       : '',
     hasCurrentIssues
-      ? '<button type="button" class="o2-msec-act" data-action="archive-errors" title="收敛当前异常状态">忽略异常</button>'
+      ? `<button type="button" class="o2-msec-act" data-action="archive-errors" ${mutationDisabled ? 'disabled' : ''}>归档异常</button>`
       : '',
-  ]
-    .filter(Boolean)
-    .join('');
+  ].join('');
 
-  const groupsHtml =
-    activeWorkers.length > 0
-      ? `${groupBlock('活跃成员', activeWorkers, activeGroupActions ? `<span class="o2-msec-acts">${activeGroupActions}</span>` : '')}${groupBlock('待命成员', idleWorkers)}`
-      : groupBlock('团队成员', idleWorkers);
+  const groupsHtml = groupBlock('活跃成员', activeWorkers) + groupBlock('已暂停成员', pausedWorkers) + groupBlock('待命成员', idleWorkers);
 
   const retiredOpen = state.rosterRetiredOpen || Boolean(q);
   const retiredHtml = retiredWorkers.length
@@ -1418,11 +1440,13 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
   return `
     <div class="o2 o2-members">
       ${searchBar}
+      ${groupActions ? `<div class="o2-msec-acts roster-actions">${groupActions}</div>` : ''}
+      ${state.confirmation === 'pause-all' ? renderConfirmation(snapshot, 'pause-all') : ''}
       ${coord && matches(coord) ? `<section class="o2-mgroup o2-mcoord">${renderMemberRow(coord, false)}</section>` : ''}
       ${groupsHtml}
       ${retiredHtml}
       ${
-        snapshot.members.length === 0 || (q && !activeWorkers.length && !idleWorkers.length && !retiredWorkers.length && !(coord && matches(coord)))
+        snapshot.members.length === 0 || (q && !activeWorkers.length && !pausedWorkers.length && !idleWorkers.length && !retiredWorkers.length && !(coord && matches(coord)))
           ? '<p class="o2-none">没有匹配的成员记录。</p>'
           : ''
       }
@@ -1443,9 +1467,9 @@ interface GraphFrame {
 }
 
 function buildGraphFrame(snapshot: SwarmSnapshot, state: UiViewState): GraphFrame {
-  const chronoFeed = getChronoFeed(snapshot.feed);
-  const total = chronoFeed.length;
   const replaying = state.replayIdx !== null;
+  const chronoFeed = replaying ? snapshot.feed : getChronoFeed(snapshot.feed);
+  const total = chronoFeed.length;
   const upto = replaying ? Math.max(0, Math.min(state.replayIdx ?? total, total)) : total;
   const currentFeed = replaying && upto > 0 ? chronoFeed[upto - 1] : null;
 
@@ -1512,6 +1536,7 @@ function buildGraphFrame(snapshot: SwarmSnapshot, state: UiViewState): GraphFram
   for (const m of snapshot.members) {
     statusByMember.set(m.id, 'idle');
   }
+  const tasksById = new Map(snapshot.tasks.map((task) => [task.id, task]));
   const edgeMap = new Map<string, SwarmEdge>();
   for (let i = 0; i < upto; i++) {
     const f = chronoFeed[i];
@@ -1522,6 +1547,12 @@ function buildGraphFrame(snapshot: SwarmSnapshot, state: UiViewState): GraphFram
     if (t === 'dispatch' || t === 'assign' || t === 'start') {
       if (f.to && f.to !== 'all') statusByMember.set(f.to, 'working');
       if (f.from) statusByMember.set(f.from, 'working');
+    } else if (t === 'status') {
+      const task = f.taskId ? tasksById.get(f.taskId) : undefined;
+      if (f.summary.includes('暂停') || normalizeTaskState(task?.state) === 'paused') {
+        const memberId = task?.memberId && task.memberId !== 'unknown' ? task.memberId : f.from;
+        if (memberId && statusByMember.get(memberId) === 'working') statusByMember.set(memberId, 'idle');
+      }
     } else if (t === 'error' || t === 'fail' || t === 'blocked') {
       if (f.from) statusByMember.set(f.from, 'error');
     } else if (t === 'report' || t === 'done' || t === 'result') {
@@ -1579,7 +1610,7 @@ function renderZoomToolbar(zoom: number): string {
         <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9"/></svg>
       </button>
       <button type="button" class="ghost-btn sm hv-zoom-fit" data-action="graph-zoom" data-zoom="fit" title="适应窗口宽度" ${isFit ? 'disabled' : ''}>
-        ${isFit ? 'Fit' : `${pct}%`}
+        ${isFit ? '适应' : `${pct}%`}
       </button>
       <button type="button" class="icon-btn sm" data-action="graph-zoom" data-zoom="in" title="放大" aria-label="放大" ${zoom >= 2.4 ? 'disabled' : ''}>
         <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9M8 3.5v9"/></svg>
@@ -1776,10 +1807,16 @@ function renderParkGraph(
     placedCells.push({ row, col, isCenter: false, zone });
   });
 
-  const minRow = Math.min(...placedCells.map((c) => c.row));
-  const maxRow = Math.max(...placedCells.map((c) => c.row));
-  const minCol = Math.min(...placedCells.map((c) => c.col));
-  const maxCol = Math.max(...placedCells.map((c) => c.col));
+  let minRow = 1;
+  let maxRow = 1;
+  let minCol = 1;
+  let maxCol = 1;
+  for (const { row, col } of placedCells) {
+    minRow = Math.min(minRow, row);
+    maxRow = Math.max(maxRow, row);
+    minCol = Math.min(minCol, col);
+    maxCol = Math.max(maxCol, col);
+  }
 
   const rowsUsed = maxRow - minRow + 1;
   const colsUsed = maxCol - minCol + 1;
@@ -1891,7 +1928,7 @@ function renderParkGraph(
       textSvg += `
         <text x="${(x + size / 2).toFixed(1)}" y="${(y + 15.5).toFixed(1)}" class="pk-t pk-office">${escapeHtml(officeTitle)}</text>
         <text x="${(x + size / 2).toFixed(1)}" y="${(y + size - (showSubLabel ? 15.5 : 7)).toFixed(1)}" class="pk-t pk-lead-nm">${escapeHtml(truncateEnd(getCleanMemberName(coord), 10))}</text>
-        ${showSubLabel ? `<text x="${(x + size / 2).toFixed(1)}" y="${(y + size - 5).toFixed(1)}" class="pk-n">Gemini 总控</text>` : ''}
+        ${showSubLabel ? `<text x="${(x + size / 2).toFixed(1)}" y="${(y + size - 5).toFixed(1)}" class="pk-n"><title>${escapeHtml(coord.model)}</title>${escapeHtml(truncateEnd(coord.model, 12))}</text>` : ''}
       `;
       continue;
     }
@@ -2240,7 +2277,8 @@ function renderMentionsGraph(
   }
 
   const selectedId = state.selectedNodeId && posMap.has(state.selectedNodeId) ? state.selectedNodeId : null;
-  const maxCount = Math.max(1, ...frame.activeEdges.map((e) => e.count || 1));
+  let maxCount = 1;
+  for (const edge of frame.activeEdges) maxCount = Math.max(maxCount, edge.count);
 
   const trimToBorder = (
     p: { x: number; y: number; w: number; h: number },
@@ -2439,7 +2477,7 @@ function renderGraph(
         <span class="replay-label">
           ${
             frame.replaying
-              ? `<b>${shownUpto} / ${totalFeed}</b>${frame.currentFeed ? ` · #${shownUpto} · ${escapeHtml(formatTime(frame.currentFeed.at))}` : ''}`
+              ? `历史快照 · <b>${shownUpto} / ${totalFeed}</b>${frame.currentFeed ? ` · #${shownUpto} · ${escapeHtml(formatTime(frame.currentFeed.at))}` : ''}`
               : `<b>${totalFeed} 条动态</b>`
           }
         </span>
@@ -2459,7 +2497,7 @@ function renderGraph(
                 <button type="button" class="gview-btn" data-action="switch-gview" data-gview="park" aria-pressed="false">小狗乐园</button>
                 <button type="button" class="gview-btn on" data-action="switch-gview" data-gview="mentions" aria-pressed="true">提及视图</button>
               </div>
-              <label class="switch" title="隐藏当前空闲成员">
+              <label class="switch" title="隐藏当前待命成员">
                 <input type="checkbox" data-action="toggle-graph-hide-inactive" ${state.graphHideInactive ? 'checked' : ''}>
                 <span class="switch-track" aria-hidden="true"></span>
                 <span>隐藏不活跃成员</span>
@@ -2499,9 +2537,7 @@ function renderGraph(
       : snapshot.tasks.filter((t) => t.memberId === selectedMember.id)
     : [];
   const relatedFeed = selectedMember
-    ? getSortedFeedDesc(
-        snapshot.feed.filter((f) => f.from === selectedMember.id || f.to === selectedMember.id)
-      )
+    ? frame.chronoFeed.slice(0, shownUpto).filter((f) => f.from === selectedMember.id || f.to === selectedMember.id).reverse()
     : [];
 
   return `
@@ -2590,21 +2626,23 @@ export function renderApp(snapshot: SwarmSnapshot, state: UiViewState): string {
     memberMap.set(m.id, m);
   }
 
-  let bodyHtml = '';
-  switch (state.activeTab) {
-    case 'board':
-      bodyHtml = renderBoard(snapshot, state, memberMap);
-      break;
-    case 'roster':
-      bodyHtml = renderRoster(snapshot, state);
-      break;
-    case 'graph':
-      bodyHtml = renderGraph(snapshot, state, memberMap);
-      break;
-    case 'overview':
-    default:
-      bodyHtml = renderOverview(snapshot, state, memberMap);
-      break;
+  let bodyHtml: string;
+  if (state.isSwitchingProject && !state.demoMode) {
+    bodyHtml = `<p class="o2-none" role="status">${state.isRefreshing || state.isMutating ? '正在切换项目…' : '所选项目尚未同步。'}</p>`;
+  } else {
+    switch (state.activeTab) {
+      case 'board':
+        bodyHtml = renderBoard(snapshot, state, memberMap);
+        break;
+      case 'roster':
+        bodyHtml = renderRoster(snapshot, state);
+        break;
+      case 'graph':
+        bodyHtml = renderGraph(snapshot, state, memberMap);
+        break;
+      default:
+        bodyHtml = renderOverview(snapshot, state, memberMap);
+    }
   }
 
   return `

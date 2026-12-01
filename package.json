@@ -1,6 +1,6 @@
 {
   "name": "magpie-swarm",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
   "description": "Magpie Swarm — 面向 Google Antigravity 的零运行时依赖跨 Harness 多模型协同 MCP Server 与像素小狗可视化调度台",
   "author": "sterben",
