@@ -1,0 +1,12 @@
+{
+  "name": "magpie-bridge",
+  "displayName": "Magpie Swarm 多模型协同",
+  "version": "2.0.0",
+  "author": "sterben",
+  "description": "将 Google Antigravity 桥接到本机 Magpie 网关与无头 Claude Code CLI，提供 /magpie 手动协同开关、事件驱动零 Token 休眠唤醒、可暂停可续跑与像素小狗「汪汪队办公室」可视化调度面板。",
+  "suggestedPrompts": [
+    "/magpie",
+    "打开 Magpie Swarm 调度面板",
+    "/magpie off"
+  ]
+}

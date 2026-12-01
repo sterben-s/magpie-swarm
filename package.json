@@ -1,0 +1,32 @@
+{
+  "name": "magpie-swarm",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Magpie Swarm — 面向 Google Antigravity 的零运行时依赖跨 Harness 多模型协同 MCP Server 与像素小狗可视化调度台",
+  "author": "sterben",
+  "license": "MIT",
+  "homepage": "https://github.com/sterben-s/magpie-swarm#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sterben-s/magpie-swarm.git"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "magpie",
+    "swarm",
+    "multi-agent",
+    "claude-code"
+  ],
+  "main": "src/server.mjs",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test tests/server.test.mjs",
+    "build:ui": "npm run build --prefix ui",
+    "install:plugin": "node scripts/install-plugin.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

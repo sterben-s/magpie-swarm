@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "magpie-bridge": {
+      "command": "node",
+      "args": [
+        "{{SERVER_ENTRY}}"
+      ],
+      "env": {
+        "MAGPIE_BASE_URL": "{{MAGPIE_BASE_URL}}",
+        "MAGPIE_SWARM_STATE_FILE": "{{DATA_DIR}}/swarm-state.json",
+        "MAGPIE_SESSIONS_FILE": "{{DATA_DIR}}/sessions.json"
+      }
+    }
+  }
+}

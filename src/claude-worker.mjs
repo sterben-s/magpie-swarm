@@ -1,0 +1,2362 @@
+/**
+ * Claude Code CLI 无头子进程调度与托管会话存储模块（零第三方依赖）。
+ *
+ * 功能：
+ * - 通过 `claude -p` 以无头模式执行或续跑（`--resume`）Claude Code 会话。
+ * - 自动校验工作目录 `cwd`，按需注入 Magpie 网关环境变量（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`）。
+ * - 解析 `--output-format json` 返回文本与 `session_id`，并将托管会话原子持久化到 `.sessions.json`。
+ * - 所有错误信息与日志严格脱敏，防止泄露 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `MAGPIE_API_KEY`。
+ */
+
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_BASE_URL, normalizeEffort, sanitizeSecret } from './magpie-client.mjs';
+import { isSameCwd, truncateText } from './swarm-store.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+/** 默认会话持久化路径（位于 magpie-mcp-bridge 项目根目录） */
+export const DEFAULT_SESSIONS_FILE = path.resolve(__dirname, '../.sessions.json');
+/** 默认后台任务持久化路径（位于 magpie-mcp-bridge 项目根目录） */
+export const DEFAULT_TASKS_FILE = path.resolve(__dirname, '../.claude-tasks.json');
+/** 零 Token 后台哨兵等待脚本路径（供宿主 run_command 后台唤醒主控） */
+export const DEFAULT_WAIT_TASKS_SCRIPT = path.resolve(__dirname, '../scripts/wait-tasks.mjs');
+/** 默认与最大单次执行超时（毫秒）：30 分钟 */
+export const DEFAULT_CLAUDE_TIMEOUT_MS = 1800000;
+export const MAX_CLAUDE_TIMEOUT_MS = 1800000;
+/** 单次 MCP 调用默认同步等待时长（毫秒）：2.5 分钟，严格低于客户端 3 分钟硬超时 */
+export const DEFAULT_WAIT_MS = 150000;
+/** 单次 MCP 调用允许的最大同步等待时长（毫秒）：2 分 45 秒 */
+export const MAX_WAIT_MS = 165000;
+/** 默认持久化最大保留会话条数 */
+export const MAX_STORED_SESSIONS = 100;
+/** 默认持久化最大保留任务条数 */
+export const MAX_STORED_TASKS = 60;
+/** 单条任务持久化的最大完整回复字符数 */
+export const MAX_STORED_RESULT_CHARS = 32000;
+/** 单次输出最大采集字节数（防止失控进程撑爆内存） */
+export const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+/** 本地免鉴权默认占位令牌 */
+export const DEFAULT_LOCAL_AUTH_TOKEN = 'magpie-local';
+/** Claude Code 2.1.332 支持的显式权限模式枚举（不含 default） */
+export const VALID_PERMISSION_MODES = Object.freeze([
+  'acceptEdits',
+  'auto',
+  'bypassPermissions',
+  'manual',
+  'dontAsk',
+  'plan',
+]);
+
+/**
+ * 脱敏多个潜在密钥字符串。
+ * @param {string} text
+ * @param {Array<string | undefined>} secrets
+ * @returns {string}
+ */
+export function sanitizeSecrets(text, secrets = []) {
+  let result = sanitizeSecret(text);
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.trim()) {
+      result = sanitizeSecret(result, secret.trim());
+    }
+  }
+  return result;
+}
+
+/**
+ * 校验并规范化工作目录，确保目录真实存在。
+ * @param {string} rawCwd
+ * @returns {Promise<string>}
+ */
+export async function validateWorkingDirectory(rawCwd) {
+  if (typeof rawCwd !== 'string' || !rawCwd.trim()) {
+    throw new Error('参数错误：cwd 为必填项且不能为空。');
+  }
+  const resolved = path.resolve(rawCwd.trim());
+  let stat;
+  try {
+    stat = await fs.stat(resolved);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error(`工作目录不存在：${resolved}`);
+    }
+    throw new Error(`无法访问工作目录 ${resolved}：${err?.message || String(err)}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`指定路径不是目录：${resolved}`);
+  }
+  return resolved;
+}
+
+/**
+ * 构造 Claude 子进程所需的环境变量（不修改当前进程环境）。
+ * @param {NodeJS.ProcessEnv} [baseEnv]
+ * @returns {{ env: NodeJS.ProcessEnv, secrets: string[] }}
+ */
+export function buildClaudeChildEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  const magpieBaseUrl =
+    typeof env.MAGPIE_BASE_URL === 'string' && env.MAGPIE_BASE_URL.trim()
+      ? env.MAGPIE_BASE_URL.trim().replace(/\/+$/, '')
+      : DEFAULT_BASE_URL;
+
+  if (!env.ANTHROPIC_BASE_URL || !String(env.ANTHROPIC_BASE_URL).trim()) {
+    env.ANTHROPIC_BASE_URL = magpieBaseUrl;
+  }
+
+  const magpieApiKey =
+    typeof env.MAGPIE_API_KEY === 'string' && env.MAGPIE_API_KEY.trim()
+      ? env.MAGPIE_API_KEY.trim()
+      : '';
+
+  const hasAuthToken =
+    typeof env.ANTHROPIC_AUTH_TOKEN === 'string' && env.ANTHROPIC_AUTH_TOKEN.trim() !== '';
+  const hasApiKey =
+    typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim() !== '';
+
+  if (!hasAuthToken && !hasApiKey) {
+    env.ANTHROPIC_AUTH_TOKEN = magpieApiKey || DEFAULT_LOCAL_AUTH_TOKEN;
+  }
+
+  const secrets = [
+    env.MAGPIE_API_KEY,
+    env.ANTHROPIC_AUTH_TOKEN,
+    env.ANTHROPIC_API_KEY,
+  ].filter((item) => typeof item === 'string' && item.trim() && item.trim() !== DEFAULT_LOCAL_AUTH_TOKEN);
+
+  // 生成用于 `--settings` 的 JSON 字符串，强制覆盖 ~/.claude/settings.json 的 env 优先级
+  const settingsEnv = {
+    ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL,
+  };
+  if (hasAuthToken) {
+    settingsEnv.ANTHROPIC_AUTH_TOKEN = String(env.ANTHROPIC_AUTH_TOKEN).trim();
+  } else if (hasApiKey) {
+    settingsEnv.ANTHROPIC_API_KEY = String(env.ANTHROPIC_API_KEY).trim();
+  } else {
+    settingsEnv.ANTHROPIC_AUTH_TOKEN = magpieApiKey || DEFAULT_LOCAL_AUTH_TOKEN;
+  }
+  const settingsOverrideJson = JSON.stringify({ env: settingsEnv });
+
+  return { env, secrets, settingsOverrideJson };
+}
+
+/**
+ * 解析无头模式最终生效的权限模式：
+ * 1. 若调用方显式传了非 'default' 的 permissionMode，校验合法后直接采用；
+ * 2. 若未传或传 'default'，优先采用合法的环境变量 CLAUDE_DEFAULT_PERMISSION_MODE；
+ * 3. 若仍未确定且调用方传入了非空 allowedTools 白名单，自动兜底使用 'dontAsk'（放行白名单、立即拒绝白名单外工具，避免挂起）；
+ * 4. 否则返回 undefined（不传递 --permission-mode）。
+ */
+export function resolveEffectivePermissionMode(permissionMode, allowedTools, env = {}) {
+  const mode = typeof permissionMode === 'string' ? permissionMode.trim() : '';
+  if (mode && mode !== 'default') {
+    if (!VALID_PERMISSION_MODES.includes(mode)) {
+      throw new Error(
+        `参数错误：不支持的 permission_mode "${mode}"，可选值为：default、${VALID_PERMISSION_MODES.join('、')}。`
+      );
+    }
+    return mode;
+  }
+
+  const envMode =
+    typeof env?.CLAUDE_DEFAULT_PERMISSION_MODE === 'string'
+      ? env.CLAUDE_DEFAULT_PERMISSION_MODE.trim()
+      : '';
+  if (envMode && VALID_PERMISSION_MODES.includes(envMode)) {
+    return envMode;
+  }
+
+  const hasAllowedTools =
+    Array.isArray(allowedTools) && allowedTools.some((t) => String(t).trim() !== '');
+  if (hasAllowedTools) {
+    return 'dontAsk';
+  }
+
+  return undefined;
+}
+
+/**
+ * 组装 Claude CLI 命令行参数。
+ * 说明：
+ * - 使用 `-p --output-format stream-json --verbose` 流式输出每步工具进度，并通过 stdin 传递 prompt 并立即关闭 stdin，避免与 `--allowedTools` 可变参数冲突或 Windows 命令行转义/长度限制。
+ * - 若未显式传 permissionMode 或传 'default'，按 CLAUDE_DEFAULT_PERMISSION_MODE 或非空 allowedTools 自动兜底 dontAsk，否则不传递 `--permission-mode`。
+ * - 若提供 settingsOverrideJson，通过 `--settings` 覆盖 `~/.claude/settings.json` 中的 env 配置。
+ */
+export function buildClaudeCliArgs({
+  sessionId,
+  model,
+  effort,
+  allowedTools,
+  permissionMode,
+  appendSystemPrompt,
+  settingsOverrideJson,
+  env,
+}) {
+  const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+
+  if (settingsOverrideJson) {
+    args.push('--settings', settingsOverrideJson);
+  }
+  if (sessionId) {
+    args.push('--resume', sessionId);
+  }
+  if (model && model.trim()) {
+    args.push('--model', model.trim());
+  }
+  const normalizedEffort = normalizeEffort(effort);
+  if (normalizedEffort) {
+    args.push('--effort', normalizedEffort);
+  }
+  if (Array.isArray(allowedTools) && allowedTools.length > 0) {
+    const cleaned = allowedTools.map((t) => String(t).trim()).filter(Boolean);
+    if (cleaned.length > 0) {
+      args.push('--allowedTools', cleaned.join(','));
+    }
+  }
+  const effectiveMode = resolveEffectivePermissionMode(permissionMode, allowedTools, env);
+  if (effectiveMode) {
+    args.push('--permission-mode', effectiveMode);
+  }
+
+  if (appendSystemPrompt && appendSystemPrompt.trim()) {
+    args.push('--append-system-prompt', appendSystemPrompt.trim());
+  }
+
+  return args;
+}
+
+/**
+ * 从 Claude `--output-format json` 输出中解析文本结果与 session_id。
+ * 兼容单个 JSON 对象、JSON 数组以及 NDJSON 多行事件。
+ * @param {string} rawStdout
+ * @returns {{ resultText: string, sessionId?: string, isError?: boolean, costUsd?: number, durationMs?: number, rawJson?: any }}
+ */
+export function parseClaudeJsonOutput(rawStdout) {
+  const trimmed = (rawStdout || '').trim();
+  if (!trimmed) {
+    return { resultText: '' };
+  }
+
+  const extractFromObject = (obj) => {
+    if (!obj || typeof obj !== 'object') {
+      return null;
+    }
+    const sessionId =
+      typeof obj.session_id === 'string' && obj.session_id.trim()
+        ? obj.session_id.trim()
+        : typeof obj.sessionId === 'string' && obj.sessionId.trim()
+          ? obj.sessionId.trim()
+          : undefined;
+
+    let resultText = '';
+    if (typeof obj.result === 'string') {
+      resultText = obj.result;
+    } else if (typeof obj.text === 'string') {
+      resultText = obj.text;
+    } else if (typeof obj.message === 'string') {
+      resultText = obj.message;
+    } else if (Array.isArray(obj.content)) {
+      resultText = obj.content
+        .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('\n');
+    } else if (obj.message && Array.isArray(obj.message.content)) {
+      resultText = obj.message.content
+        .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('\n');
+    }
+
+    return {
+      resultText,
+      sessionId,
+      isError: obj.is_error === true || obj.subtype === 'error',
+      costUsd: typeof obj.total_cost_usd === 'number' ? obj.total_cost_usd : undefined,
+      durationMs: typeof obj.duration_ms === 'number' ? obj.duration_ms : undefined,
+      rawJson: obj,
+    };
+  };
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      // 若返回事件数组，优先从尾部找 result 类型或汇总最后一条有效记录
+      for (let i = parsed.length - 1; i >= 0; i -= 1) {
+        const item = parsed[i];
+        if (item && typeof item === 'object' && (item.type === 'result' || item.result !== undefined)) {
+          const extracted = extractFromObject(item);
+          if (extracted) return extracted;
+        }
+      }
+      const last = extractFromObject(parsed[parsed.length - 1]);
+      if (last) return last;
+    } else {
+      const single = extractFromObject(parsed);
+      if (single) return single;
+    }
+  } catch {
+    // 按多行 NDJSON / stream-json 解析：优先采纳 type === 'result' 行，并保留沿途捕获的 session_id
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let lastValid = null;
+    let resultRow = null;
+    let seenSessionId;
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line);
+        const extracted = extractFromObject(obj);
+        if (!extracted) continue;
+        if (extracted.sessionId) {
+          seenSessionId = extracted.sessionId;
+        }
+        if (obj.type === 'result' || obj.result !== undefined) {
+          resultRow = {
+            ...extracted,
+            sessionId: extracted.sessionId || seenSessionId,
+          };
+        } else if (extracted.resultText || extracted.sessionId) {
+          lastValid = {
+            ...extracted,
+            sessionId: extracted.sessionId || seenSessionId,
+          };
+        }
+      } catch {
+        // 忽略非 JSON 行
+      }
+    }
+    if (resultRow) {
+      return resultRow;
+    }
+    if (lastValid) {
+      return lastValid;
+    }
+  }
+
+  return { resultText: trimmed };
+}
+
+/**
+ * 默认追加给无头会话的轻量宏观阶段提示（零额外工具调用）：
+ * 说明：Claude Code -p 无头模式下不暴露 TodoWrite 工具，改用轻量文本标记；
+ * 开工前先用一行 `[步骤计划]` 列出全阶段，随后每步前输出 `[步骤 X/Y]`，让悬停清单从第 1 步起即可看到所有待执行步骤内容。
+ */
+const DEFAULT_TODO_GUIDANCE =
+  '若当前任务包含 2 个及以上宏观阶段，请在开始第 1 步前先单独输出一行完整中文计划（格式：[步骤计划] 1. 第一步简述 | 2. 第二步简述 | 3. 第三步简述），并在进入每个新阶段前单独输出一行进度标记（格式：[步骤 X/Y] 当前阶段简述），无需调用 TodoWrite 工具。';
+
+/**
+ * 规范化单条 Claude 清单状态。
+ */
+function normalizeTodoStatus(rawStatus) {
+  const s = String(rawStatus || '').toLowerCase().trim();
+  if (s === 'completed' || s === 'done') return 'completed';
+  if (s === 'in_progress' || s === 'working' || s === 'running') return 'in_progress';
+  if (s === 'deleted' || s === 'cancelled') return 'deleted';
+  return 'pending';
+}
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+/**
+ * 将纯英文思考小标题（如 "Implementing ranked results"）转为简洁可读的中文阶段描述，
+ * 避免面板上出现难以理解的英文内部思考标题。
+ */
+function localizeThinkingHeading(heading) {
+  const clean = String(heading || '').trim();
+  if (!clean) return '';
+  if (CJK_RE.test(clean)) {
+    return truncateText(clean, 56);
+  }
+  const lower = clean.toLowerCase();
+  if (/\b(implement|build|add|develop|cod|generat|creat)/i.test(lower)) return '正在实现功能代码...';
+  if (/\b(writ|draft|compos|author|sav|export)/i.test(lower)) return '正在编写文件内容...';
+  if (/\b(check|verif|validat|audit|review|confirm|match|assert)/i.test(lower)) return '正在核验与检查结果...';
+  if (/\b(fix|debug|resolv|repair|troubleshoot|patch)/i.test(lower)) return '正在排查并修复问题...';
+  if (/\b(test|run|execut|fill|submit|click|upload|browser)/i.test(lower)) return '正在运行脚本与实测...';
+  if (/\b(updat|edit|modif|refactor|clean|polish|optimiz|adjust|format)/i.test(lower)) return '正在修改与优化实现...';
+  if (/\b(read|analyz|inspect|explor|search|scan|find|parse|extract|map|load)/i.test(lower)) return '正在分析资料与结构...';
+  if (/\b(plan|prepar|design|outlin|structur|organiz)/i.test(lower)) return '正在规划执行方案...';
+  if (/\b(finish|summariz|report|wrap|final|complet|output)/i.test(lower)) return '正在整理最终结果...';
+  return '正在深度思考分析...';
+}
+
+/**
+ * 从 thinking 文本中提取最新的 Markdown 粗体思考标题（中文优先保留原文，纯英文自动转为中文阶段）。
+ */
+function extractLatestThinkingHeading(rawThinking, secrets = []) {
+  const safe = sanitizeSecrets(String(rawThinking || ''), secrets);
+  const matches = [...safe.matchAll(/\*\*([^*\r\n]{2,72})\*\*/g)];
+  if (matches.length === 0) {
+    return { text: '', isNativeChinese: false };
+  }
+  // 优先取最后一条包含中文的思考标题
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const candidate = matches[i][1].replace(/\s+/g, ' ').trim();
+    if (CJK_RE.test(candidate)) {
+      return { text: truncateText(candidate, 56), isNativeChinese: true };
+    }
+  }
+  const latest = matches[matches.length - 1][1].replace(/\s+/g, ' ').trim();
+  return { text: localizeThinkingHeading(latest), isNativeChinese: false };
+}
+
+/**
+ * 从 assistant 文本中解析完整步骤计划（支持单行 `[步骤计划] 1. A | 2. B | 3. C` 与多行编号列表）。
+ * @param {string} rawText
+ * @param {string[]} [secrets]
+ * @returns {string[] | null}
+ */
+export function extractStepPlanFromText(rawText, secrets = []) {
+  const safe = sanitizeSecrets(String(rawText || ''), secrets);
+  const lines = safe.split(/\r?\n/);
+  const headerRe = /^\s*(?:[-*]\s*)?(?:\[|【)\s*(?:步骤计划|执行计划|任务计划)\s*(?:\]|】)\s*[:：\-—]?\s*(.*)$/;
+  const itemPrefixRe = /^\s*(?:[-*]\s*)?(?:\d{1,2}\s*[.、)）:：]\s*)/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(headerRe);
+    if (!m) continue;
+
+    const rest = (m[1] || '').trim();
+    const collected = [];
+
+    if (rest) {
+      // 优先按 | / ｜ / ; / ； 拆分单行计划
+      const byDelim = rest
+        .split(/\s*[|｜;；]\s*/)
+        .map((seg) => seg.replace(/\*\*/g, '').replace(itemPrefixRe, '').trim())
+        .filter(Boolean);
+      if (byDelim.length >= 2) {
+        for (const seg of byDelim) {
+          collected.push(truncateText(seg, 64));
+        }
+      } else {
+        // 兼容无分隔符但带编号的单行写法（如 "1. 核对路径 2. 跑单测 3. 输出报告"）
+        const numbered = [...rest.matchAll(/(?:^|\s)\d{1,2}\s*[.、)）]\s*([^0-9\r\n][^\r\n]*?)(?=(?:\s+\d{1,2}\s*[.、)）])|$)/g)];
+        if (numbered.length >= 2) {
+          for (const nm of numbered) {
+            const label = nm[1].replace(/\*\*/g, '').trim();
+            if (label) collected.push(truncateText(label, 64));
+          }
+        }
+      }
+    }
+
+    // 若标题同行没有完整列表，继续收集紧随其后的多行编号项（遇到空行或 [步骤 X/Y] 停止）
+    if (collected.length < 2) {
+      collected.length = 0;
+      for (let j = i + 1; j < lines.length && collected.length < 20; j += 1) {
+        const ln = lines[j].trim();
+        if (!ln) {
+          if (collected.length > 0) break;
+          continue;
+        }
+        if (/^(?:\[|【)\s*(?:步骤|第)/.test(ln)) break;
+        const itemMatch = ln.match(/^(?:[-*]\s*)?\d{1,2}\s*[.、)）:：]\s*(.+)$/);
+        if (!itemMatch) {
+          if (collected.length > 0) break;
+          continue;
+        }
+        const label = itemMatch[1].replace(/\*\*/g, '').trim();
+        if (label) {
+          collected.push(truncateText(label, 64));
+        }
+      }
+    }
+
+    if (collected.length >= 2) {
+      return collected.slice(0, 20);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 从 assistant 文本中解析宏观步骤标记（支持 "[步骤 2/4] xxx" 或 "【第 2 步 / 共 4 步】xxx"）。
+ */
+function extractStepMarkerFromText(rawText, secrets = []) {
+  const safe = sanitizeSecrets(String(rawText || ''), secrets);
+  const lines = safe.split(/\r?\n/);
+  let found = null;
+  const re =
+    /^\s*(?:[-*]\s*)?(?:\[|【)\s*(?:步骤|第)?\s*(\d{1,2})\s*(?:步)?\s*[/／]\s*(?:共\s*)?(\d{1,2})\s*(?:步)?\s*(?:\]|】)\s*[:：\-—]?\s*(.+?)\s*$/;
+  for (const line of lines) {
+    const m = line.match(re);
+    if (m) {
+      const idx = Number(m[1]);
+      const total = Number(m[2]);
+      const label = truncateText(m[3].replace(/\*\*/g, '').trim(), 64);
+      if (idx >= 1 && total >= idx && total <= 20 && label) {
+        found = { stepIndex: idx, stepTotal: total, label };
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * 从 assistant 普通阶段说明文本中提取可读的首句摘要（过滤 No response requested 等空壳占位）。
+ */
+function extractAssistantStageSummary(rawText, secrets = []) {
+  const safe = sanitizeSecrets(String(rawText || ''), secrets).trim();
+  if (!safe || /^no response requested\.?$/i.test(safe)) {
+    return '';
+  }
+  const firstLine = safe
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^#+\s*/, '').replace(/\*\*/g, '').trim())
+    .find(Boolean);
+  if (!firstLine) {
+    return '';
+  }
+  return truncateText(firstLine, 56);
+}
+
+/**
+ * 提取工具调用的精简可读动作与写入文件路径（用于断点摘要与实时状态查询）。
+ */
+function summarizeToolAction(tool, secrets = []) {
+  const name = String(tool?.name || '').trim();
+  if (!name || name === 'TodoWrite' || name === 'TaskCreate' || name === 'TaskUpdate' || name === 'ToolSearch') {
+    return null;
+  }
+  const input = tool?.input && typeof tool.input === 'object' ? tool.input : {};
+  const fileCandidate =
+    typeof input.file_path === 'string' && input.file_path.trim()
+      ? input.file_path.trim()
+      : typeof input.path === 'string' && input.path.trim()
+        ? input.path.trim()
+        : typeof input.notebook_path === 'string' && input.notebook_path.trim()
+          ? input.notebook_path.trim()
+          : '';
+  const safeFile = fileCandidate ? sanitizeSecrets(fileCandidate, secrets) : '';
+  const isWriteTool = /^(Write|Edit|MultiEdit|NotebookEdit)$/i.test(name);
+
+  if (safeFile) {
+    return {
+      name,
+      summary: `${name}: ${truncateText(safeFile, 84)}`,
+      filePath: isWriteTool ? safeFile : undefined,
+    };
+  }
+  if (/^(Bash|PowerShell|Shell)$/i.test(name) && typeof input.command === 'string' && input.command.trim()) {
+    const safeCmd = truncateText(sanitizeSecrets(input.command.replace(/\s+/g, ' ').trim(), secrets), 72);
+    return {
+      name,
+      summary: `${name}: ${safeCmd}`,
+    };
+  }
+  if (typeof input.pattern === 'string' && input.pattern.trim()) {
+    return {
+      name,
+      summary: `${name}: ${truncateText(sanitizeSecrets(input.pattern.trim(), secrets), 60)}`,
+    };
+  }
+  if (typeof input.url === 'string' && input.url.trim()) {
+    return {
+      name,
+      summary: `${name}: ${truncateText(sanitizeSecrets(input.url.trim(), secrets), 72)}`,
+    };
+  }
+  return { name, summary: name };
+}
+
+/**
+ * 解析单行 stream-json 事件，提取增量进度信息与结构化断点动作：
+ * 优先级：TodoWrite/TaskCreate/TaskUpdate > 文本 "[步骤 X/Y] ..." 标记 > 阶段说明文本 / thinking 粗体标题 > 通用兜底文案。
+ */
+export function extractStreamProgressEvent(rawLine, secrets = []) {
+  const line = String(rawLine || '').trim();
+  if (!line || !line.startsWith('{')) {
+    return null;
+  }
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object') {
+    return null;
+  }
+
+  const sessionId =
+    typeof obj.session_id === 'string' && obj.session_id.trim()
+      ? obj.session_id.trim()
+      : typeof obj.sessionId === 'string' && obj.sessionId.trim()
+        ? obj.sessionId.trim()
+        : undefined;
+
+  if (obj.type === 'system' && obj.subtype === 'init') {
+    return {
+      sessionId,
+      todoOps: [],
+      activity: '正在分析任务...',
+      isGeneric: true,
+    };
+  }
+
+  if (obj.type === 'assistant' && obj.message && Array.isArray(obj.message.content)) {
+    const blocks = obj.message.content;
+    const toolUses = blocks.filter((b) => b && b.type === 'tool_use');
+    const todoOps = [];
+    const toolActions = [];
+
+    for (const tool of toolUses) {
+      const name = String(tool.name || '').trim();
+      const input = tool.input && typeof tool.input === 'object' ? tool.input : {};
+
+      if (name === 'TodoWrite' && Array.isArray(input.todos)) {
+        const items = input.todos
+          .filter((item) => item && typeof item === 'object')
+          .map((item) => {
+            const rawText = item.activeForm || item.content || item.subject || '';
+            return {
+              content: truncateText(sanitizeSecrets(String(item.content || rawText), secrets), 80),
+              activeForm: truncateText(sanitizeSecrets(String(rawText), secrets), 80),
+              status: normalizeTodoStatus(item.status),
+            };
+          })
+          .filter((item) => item.content || item.activeForm);
+        todoOps.push({ op: 'replace', items });
+      } else if (name === 'TaskCreate') {
+        const rawText = input.activeForm || input.subject || input.description || '';
+        const text = truncateText(sanitizeSecrets(String(rawText), secrets), 80);
+        if (text) {
+          todoOps.push({
+            op: 'create',
+            item: {
+              content: truncateText(sanitizeSecrets(String(input.subject || text), secrets), 80),
+              activeForm: text,
+              status: 'pending',
+            },
+          });
+        }
+      } else if (name === 'TaskUpdate') {
+        const taskId = input.taskId !== undefined ? String(input.taskId).trim() : '';
+        if (taskId) {
+          todoOps.push({
+            op: 'update',
+            taskId,
+            status: input.status ? normalizeTodoStatus(input.status) : undefined,
+            content:
+              typeof input.subject === 'string' && input.subject.trim()
+                ? truncateText(sanitizeSecrets(input.subject, secrets), 80)
+                : undefined,
+            activeForm:
+              typeof input.activeForm === 'string' && input.activeForm.trim()
+                ? truncateText(sanitizeSecrets(input.activeForm, secrets), 80)
+                : undefined,
+          });
+        }
+      } else {
+        const action = summarizeToolAction(tool, secrets);
+        if (action) {
+          toolActions.push(action);
+        }
+      }
+    }
+
+    const textBlocks = blocks.filter(
+      (b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()
+    );
+    let assistantTextSnippet = '';
+    if (textBlocks.length > 0) {
+      const joinedRaw = sanitizeSecrets(textBlocks.map((b) => b.text).join('\n'), secrets).trim();
+      if (joinedRaw && !/^no response requested\.?$/i.test(joinedRaw)) {
+        assistantTextSnippet = truncateText(joinedRaw.replace(/\s+/g, ' '), 240);
+      }
+    }
+
+    if (todoOps.length > 0) {
+      return {
+        sessionId,
+        todoOps,
+        toolActions,
+        assistantTextSnippet: assistantTextSnippet || undefined,
+        activity: '',
+        isGeneric: false,
+      };
+    }
+
+    // 优先检查 assistant 文本块（[步骤计划] + 宏观 [步骤 X/Y] 标记或阶段说明）
+    if (textBlocks.length > 0) {
+      const joinedText = textBlocks.map((b) => b.text).join('\n');
+      const planLabels = extractStepPlanFromText(joinedText, secrets);
+      const marker = extractStepMarkerFromText(joinedText, secrets);
+      if (planLabels || marker) {
+        const textTodoOps = [];
+        if (planLabels) {
+          textTodoOps.push({
+            op: 'step_plan',
+            labels: planLabels,
+          });
+        }
+        if (marker) {
+          textTodoOps.push({
+            op: 'step_marker',
+            stepIndex: marker.stepIndex,
+            stepTotal: marker.stepTotal,
+            label: marker.label,
+          });
+        }
+        return {
+          sessionId,
+          todoOps: textTodoOps,
+          toolActions,
+          assistantTextSnippet: assistantTextSnippet || undefined,
+          activity: marker ? marker.label : planLabels[0] || '',
+          isGeneric: false,
+        };
+      }
+      const stageSummary = extractAssistantStageSummary(joinedText, secrets);
+      if (stageSummary) {
+        return {
+          sessionId,
+          todoOps: [],
+          toolActions,
+          assistantTextSnippet: assistantTextSnippet || undefined,
+          activity: CJK_RE.test(stageSummary) ? stageSummary : localizeThinkingHeading(stageSummary),
+          isGeneric: false,
+          isNativeChinese: CJK_RE.test(stageSummary),
+        };
+      }
+    }
+
+    // 其次提取 thinking 块里的粗体思考标题（优先中文；纯英文自动转为中文阶段描述，不覆盖已有中文阶段）
+    const thinkingBlocks = blocks.filter((b) => b && b.type === 'thinking');
+    if (thinkingBlocks.length > 0) {
+      const joinedThinking = thinkingBlocks
+        .map((b) => (typeof b.thinking === 'string' ? b.thinking : ''))
+        .join('\n');
+      const heading = extractLatestThinkingHeading(joinedThinking, secrets);
+      if (heading.text) {
+        return {
+          sessionId,
+          todoOps: [],
+          toolActions,
+          assistantTextSnippet: assistantTextSnippet || undefined,
+          activity: heading.text,
+          isGeneric: !heading.isNativeChinese,
+          isNativeChinese: heading.isNativeChinese,
+        };
+      }
+      return {
+        sessionId,
+        todoOps: [],
+        toolActions,
+        assistantTextSnippet: assistantTextSnippet || undefined,
+        activity: '正在思考分析...',
+        isGeneric: true,
+        isNativeChinese: false,
+      };
+    }
+
+    if (toolUses.length > 0) {
+      return {
+        sessionId,
+        todoOps: [],
+        toolActions,
+        assistantTextSnippet: assistantTextSnippet || undefined,
+        activity: '正在执行任务...',
+        isGeneric: true,
+      };
+    }
+  }
+
+  if (obj.type === 'result') {
+    return {
+      sessionId,
+      todoOps: [],
+      activity: obj.is_error ? '执行遇到异常，正在汇总...' : '正在汇总执行结果...',
+      isGeneric: true,
+    };
+  }
+
+  if (sessionId) {
+    return { sessionId, todoOps: [], activity: '', isGeneric: true };
+  }
+  return null;
+}
+
+/**
+ * 维护单次 Claude 会话的内置清单步骤状态（TodoWrite / TaskCreate / TaskUpdate）。
+ */
+export function createTodoProgressTracker() {
+  /** @type {Array<{ id: string, content: string, activeForm: string, status: string }>} */
+  let items = [];
+  let nextSeq = 1;
+
+  function applyOps(ops = []) {
+    let changed = false;
+    for (const op of ops) {
+      if (op.op === 'replace' && Array.isArray(op.items)) {
+        items = op.items.map((it, idx) => ({
+          id: String(idx + 1),
+          content: it.content || it.activeForm || '',
+          activeForm: it.activeForm || it.content || '',
+          status: it.status || 'pending',
+        }));
+        nextSeq = items.length + 1;
+        changed = true;
+      } else if (op.op === 'create' && op.item) {
+        items.push({
+          id: String(nextSeq++),
+          content: op.item.content || op.item.activeForm || '',
+          activeForm: op.item.activeForm || op.item.content || '',
+          status: op.item.status || 'pending',
+        });
+        changed = true;
+      } else if (op.op === 'step_plan' && Array.isArray(op.labels) && op.labels.length >= 2) {
+        // 预先填充全阶段中文计划，让未执行步骤也能在悬停清单里显示具体要做什么
+        const labels = op.labels.slice(0, 20);
+        const nextItems = labels.map((label, idx) => {
+          const prev = items[idx];
+          const keptStatus =
+            prev && (prev.status === 'completed' || prev.status === 'in_progress')
+              ? prev.status
+              : 'pending';
+          return {
+            id: String(idx + 1),
+            content: label,
+            activeForm: label,
+            status: keptStatus,
+          };
+        });
+        items = nextItems;
+        nextSeq = items.length + 1;
+        changed = true;
+      } else if (op.op === 'step_marker' && op.stepTotal >= 1 && op.stepIndex >= 1) {
+        // 兼容文本宏观步骤标记（如 "[步骤 2/4] 整理校验规则"）：按总步数维护清单，保留已提前写入的计划描述
+        const total = Math.min(20, Math.max(op.stepTotal, items.length));
+        while (items.length < total) {
+          const n = items.length + 1;
+          items.push({
+            id: String(n),
+            content: `待执行（步骤 ${n}）`,
+            activeForm: `待执行（步骤 ${n}）`,
+            status: 'pending',
+          });
+        }
+        for (let i = 0; i < items.length; i += 1) {
+          if (i + 1 < op.stepIndex) {
+            items[i].status = 'completed';
+          } else if (i + 1 === op.stepIndex) {
+            items[i].status = 'in_progress';
+            if (op.label) {
+              items[i].content = op.label;
+              items[i].activeForm = op.label;
+            }
+          } else if (items[i].status === 'in_progress') {
+            items[i].status = 'pending';
+          }
+        }
+        nextSeq = items.length + 1;
+        changed = true;
+      } else if (op.op === 'update' && op.taskId) {
+        const idx = items.findIndex((it) => it.id === op.taskId);
+        if (idx >= 0) {
+          if (op.status === 'deleted') {
+            items.splice(idx, 1);
+          } else {
+            if (op.status) items[idx].status = op.status;
+            if (op.content) items[idx].content = op.content;
+            if (op.activeForm) items[idx].activeForm = op.activeForm;
+          }
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  function getProgress() {
+    const activeItems = items.filter((it) => it.status !== 'deleted');
+    const stepTotal = activeItems.length;
+    if (stepTotal === 0) {
+      return null;
+    }
+
+    const inProgIdx = activeItems.findIndex((it) => it.status === 'in_progress');
+    const completedCount = activeItems.filter((it) => it.status === 'completed').length;
+    let stepIndex;
+    let current;
+
+    if (inProgIdx >= 0) {
+      stepIndex = inProgIdx + 1;
+      current = activeItems[inProgIdx];
+    } else if (completedCount >= stepTotal) {
+      stepIndex = stepTotal;
+      current = activeItems[stepTotal - 1];
+    } else {
+      const nextPendingIdx = activeItems.findIndex((it) => it.status === 'pending');
+      stepIndex = nextPendingIdx >= 0 ? nextPendingIdx + 1 : Math.max(1, completedCount);
+      current = activeItems[stepIndex - 1] || activeItems[0];
+    }
+
+    return {
+      stepIndex,
+      stepTotal,
+      activity: (current?.activeForm || current?.content || '').trim(),
+      todos: activeItems.slice(0, 8).map((it) => ({
+        text: it.content || it.activeForm,
+        status: it.status,
+      })),
+    };
+  }
+
+  return { applyOps, getProgress };
+}
+
+/**
+ * 截取会话摘要文本，避免 .sessions.json 体积膨胀。
+ */
+function buildSessionSummary(prompt, resultText) {
+  return truncateText(resultText || prompt || '', 160);
+}
+
+/**
+ * 从磁盘读取托管会话列表。文件不存在时返回空数组。
+ * @param {string} [sessionsFile]
+ * @returns {Promise<Array<object>>}
+ */
+export async function readManagedSessions(sessionsFile = DEFAULT_SESSIONS_FILE) {
+  let raw;
+  try {
+    raw = await fs.readFile(sessionsFile, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return [];
+    }
+    throw new Error(`读取会话索引文件失败（${sessionsFile}）：${err?.message || String(err)}`);
+  }
+
+  if (!raw.trim()) {
+    return [];
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item) => item && typeof item.session_id === 'string');
+    }
+    if (parsed && Array.isArray(parsed.sessions)) {
+      return parsed.sessions.filter((item) => item && typeof item.session_id === 'string');
+    }
+    return [];
+  } catch {
+    throw new Error(`会话索引文件已损坏或不是合法 JSON：${sessionsFile}`);
+  }
+}
+
+/** 进程内按文件路径维度的串行写队列，防止并发读写 .sessions.json 丢失更新 */
+const sessionWriteChains = new Map();
+
+/**
+ * 原子更新托管会话记录（按 session_id 去重并置顶，限制最大条数）。
+ * 通过路径级串行队列 + 随机后缀临时文件 + rename 实现并发安全的原子写入。
+ */
+export function upsertManagedSession(
+  record,
+  sessionsFile = DEFAULT_SESSIONS_FILE,
+  maxSessions = MAX_STORED_SESSIONS
+) {
+  if (!record || !record.session_id) {
+    return Promise.resolve();
+  }
+
+  const key = path.resolve(sessionsFile);
+  const prev = sessionWriteChains.get(key) || Promise.resolve();
+  const nextTask = prev.then(async () => {
+    let existing = [];
+    try {
+      existing = await readManagedSessions(sessionsFile);
+    } catch {
+      // 索引异常时覆盖重建为有效结构，避免阻断正常执行
+      existing = [];
+    }
+
+    const filtered = existing.filter((item) => item.session_id !== record.session_id);
+    const nextList = [record, ...filtered].slice(0, maxSessions);
+    const payload = JSON.stringify({ version: 1, sessions: nextList }, null, 2);
+
+    const dir = path.dirname(sessionsFile);
+    await fs.mkdir(dir, { recursive: true });
+    const tempFile = `${sessionsFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
+    await fs.writeFile(tempFile, `${payload}\n`, 'utf8');
+    await fs.rename(tempFile, sessionsFile);
+  });
+
+  const settled = nextTask.catch(() => {});
+  sessionWriteChains.set(key, settled);
+  return nextTask;
+}
+
+/**
+ * 推导默认任务持久化文件路径（放在 sessionsFile 同目录下，保证单测与可移植目录自动隔离）。
+ */
+export function resolveDefaultTasksFile(sessionsFile = DEFAULT_SESSIONS_FILE) {
+  const dir = path.dirname(path.resolve(sessionsFile));
+  return path.join(dir, '.claude-tasks.json');
+}
+
+/**
+ * 从磁盘读取托管后台任务记录列表。文件不存在时返回空数组。
+ */
+export async function readManagedTasks(tasksFile) {
+  if (!tasksFile) return [];
+  let raw;
+  try {
+    raw = await fs.readFile(tasksFile, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return [];
+    }
+    throw new Error(`读取任务记录文件失败（${tasksFile}）：${err?.message || String(err)}`);
+  }
+  if (!raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item) => item && typeof item.task_id === 'string');
+    }
+    if (parsed && Array.isArray(parsed.tasks)) {
+      return parsed.tasks.filter((item) => item && typeof item.task_id === 'string');
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 原子更新单条托管任务记录（按 task_id 去重并置顶，限制最大条数）。
+ */
+export function upsertManagedTask(record, tasksFile, maxTasks = MAX_STORED_TASKS) {
+  if (!record || !record.task_id || !tasksFile) {
+    return Promise.resolve();
+  }
+  const key = path.resolve(tasksFile);
+  const prev = sessionWriteChains.get(key) || Promise.resolve();
+  const nextTask = prev.then(async () => {
+    let existing = [];
+    try {
+      existing = await readManagedTasks(tasksFile);
+    } catch {
+      existing = [];
+    }
+    const filtered = existing.filter((item) => item.task_id !== record.task_id);
+    const nextList = [record, ...filtered].slice(0, maxTasks);
+    const payload = JSON.stringify({ version: 1, tasks: nextList }, null, 2);
+    const dir = path.dirname(tasksFile);
+    await fs.mkdir(dir, { recursive: true });
+    const tempFile = `${tasksFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
+    await fs.writeFile(tempFile, `${payload}\n`, 'utf8');
+    await fs.rename(tempFile, tasksFile);
+  });
+  const settled = nextTask.catch(() => {});
+  sessionWriteChains.set(key, settled);
+  return nextTask;
+}
+
+/**
+ * 将流式采集的断点信息格式化为可读的中文结构化摘要。
+ */
+export function formatStructuredCheckpoint(checkpoint) {
+  if (!checkpoint || typeof checkpoint !== 'object') {
+    return '';
+  }
+  const lines = [];
+  if (checkpoint.sessionId) {
+    lines.push(`- session_id: ${checkpoint.sessionId}（可直接用 claude_resume 续跑补完）`);
+  }
+  if (checkpoint.activity) {
+    lines.push(`- 最新阶段: ${checkpoint.activity}`);
+  }
+  if (Array.isArray(checkpoint.recentTools) && checkpoint.recentTools.length > 0) {
+    lines.push(`- 最近操作: ${checkpoint.recentTools.join(' → ')}`);
+  }
+  if (Array.isArray(checkpoint.touchedFiles) && checkpoint.touchedFiles.length > 0) {
+    lines.push(`- 已改动文件: ${checkpoint.touchedFiles.join('、')}`);
+  }
+  if (checkpoint.lastAssistantText) {
+    lines.push(`- 最后回复摘录: ${checkpoint.lastAssistantText}`);
+  }
+  if (lines.length === 0) {
+    return '';
+  }
+  return `【结构化断点摘要】\n${lines.join('\n')}`;
+}
+
+/**
+ * 终止子进程及其派生进程树（Windows 优先使用 taskkill /T /F 防止残留僵尸 claude.exe）。
+ */
+function killProcessTree(child) {
+  if (!child || child.killed) {
+    return;
+  }
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // 忽略强杀异常
+        }
+      });
+      return;
+    } catch {
+      // taskkill 启动失败时回退到 Node 原生 kill
+    }
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // 忽略杀进程异常
+  }
+  setTimeout(() => {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // 忽略强杀异常
+    }
+  }, 2000).unref();
+}
+
+/**
+ * 提取超时发生前的关键诊断：优先输出流式采集的结构化断点摘要；
+ * 若无流式事件（例如子进程未输出 stream-json），回退为脱敏后的末尾输出片段。
+ */
+export function buildTimeoutDiagnostic(stderr, stdout, secrets = [], checkpoint = null) {
+  const structured = formatStructuredCheckpoint(checkpoint);
+  if (structured) {
+    const safeErr = sanitizeSecrets(stderr || '', secrets).replace(/\s+/g, ' ').trim();
+    if (safeErr) {
+      const errTail = safeErr.length > 140 ? `...${safeErr.slice(-137)}` : safeErr;
+      return `${structured}\n- stderr 末尾: ${errTail}`;
+    }
+    return structured;
+  }
+  const safeErr = sanitizeSecrets(stderr || '', secrets).replace(/\s+/g, ' ').trim();
+  const safeOut = sanitizeSecrets(stdout || '', secrets).replace(/\s+/g, ' ').trim();
+  const combined = safeErr && safeOut ? `stderr: ${safeErr} | stdout: ${safeOut}` : safeErr || safeOut;
+  if (!combined) {
+    return '';
+  }
+  return combined.length > 180 ? `...${combined.slice(-177)}` : combined;
+}
+
+/**
+ * 通过子进程执行 Claude CLI（支持 .cmd/.bat/.exe 及无扩展名可执行文件）。
+ * 使用 stdin 传递 prompt 并立即关闭 stdin，防止 3 秒等待或可变参数冲突；
+ * 实时按行解析 stream-json 维护结构化断点，并在提供 onProgress 时节流回报步数、活动与 session_id。
+ */
+function executeClaudeProcess({
+  bin,
+  args,
+  cwd,
+  env,
+  prompt,
+  timeoutMs,
+  secrets,
+  onProgress,
+  registerCancel,
+}) {
+  return new Promise((resolve, reject) => {
+    const isWindowsCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+    const command = isWindowsCmd ? process.env.ComSpec || 'cmd.exe' : bin;
+    const finalArgs = isWindowsCmd ? ['/d', '/s', '/c', bin, ...args] : args;
+
+    let child;
+    try {
+      child = spawn(command, finalArgs, {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      reject(
+        new Error(`启动 Claude CLI 失败（${bin}）：${sanitizeSecrets(err?.message || String(err), secrets)}`)
+      );
+      return;
+    }
+
+    // 写入 prompt 到 stdin 并立即关闭写入端
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // 子进程提前退出时忽略 EPIPE
+      });
+      child.stdin.end(prompt, 'utf8');
+    }
+
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let streamLineBuf = '';
+    const todoTracker = createTodoProgressTracker();
+    let discoveredSessionId;
+    let latestActivity = '';
+    const recentTools = [];
+    const touchedFiles = [];
+    let lastAssistantText = '';
+    let hasSpecificActivity = false;
+    let lastPayloadKey = '';
+    let lastReportAt = 0;
+    let timedOut = false;
+    let cancelled = false;
+    let cancelReason = '';
+    let settled = false;
+    let forceResolveTimer = null;
+
+    const getCheckpointSnapshot = () => {
+      const snap = {};
+      if (discoveredSessionId) snap.sessionId = discoveredSessionId;
+      if (latestActivity) snap.activity = latestActivity;
+      if (recentTools.length > 0) snap.recentTools = [...recentTools];
+      if (touchedFiles.length > 0) snap.touchedFiles = [...touchedFiles];
+      if (lastAssistantText) snap.lastAssistantText = lastAssistantText;
+      return Object.keys(snap).length > 0 ? snap : null;
+    };
+
+    const emitProgressLine = (line) => {
+      const evt = extractStreamProgressEvent(line, secrets);
+      if (!evt) return;
+
+      const sessionChanged = Boolean(evt.sessionId && evt.sessionId !== discoveredSessionId);
+      if (sessionChanged) {
+        discoveredSessionId = evt.sessionId;
+      }
+
+      let checkpointChanged = false;
+      if (Array.isArray(evt.toolActions) && evt.toolActions.length > 0) {
+        for (const action of evt.toolActions) {
+          if (action.summary && recentTools[recentTools.length - 1] !== action.summary) {
+            recentTools.push(action.summary);
+            if (recentTools.length > 5) {
+              recentTools.shift();
+            }
+            checkpointChanged = true;
+          }
+          if (action.filePath && !touchedFiles.includes(action.filePath)) {
+            touchedFiles.push(action.filePath);
+            if (touchedFiles.length > 10) {
+              touchedFiles.shift();
+            }
+            checkpointChanged = true;
+          }
+        }
+      }
+      if (evt.assistantTextSnippet && evt.assistantTextSnippet !== lastAssistantText) {
+        lastAssistantText = evt.assistantTextSnippet;
+        checkpointChanged = true;
+      }
+
+      const todoChanged =
+        Array.isArray(evt.todoOps) && evt.todoOps.length > 0
+          ? todoTracker.applyOps(evt.todoOps)
+          : false;
+      const todoProgress = todoTracker.getProgress();
+
+      let payload;
+      if (todoProgress) {
+        // 最高优先级：宏观步骤清单（TodoWrite 或 [步骤 X/Y]），绝不被普通 thinking/工具噪音冲刷
+        hasSpecificActivity = true;
+        if (todoProgress.activity) latestActivity = todoProgress.activity;
+        payload = {
+          stepIndex: todoProgress.stepIndex,
+          stepTotal: todoProgress.stepTotal,
+          activity: todoProgress.activity,
+          todos: todoProgress.todos,
+          sessionId: discoveredSessionId,
+        };
+      } else if (evt.activity && !evt.isGeneric) {
+        // 次优先级：真实的阶段说明或 thinking 粗体标题
+        hasSpecificActivity = true;
+        latestActivity = evt.activity;
+        payload = {
+          activity: evt.activity,
+          sessionId: discoveredSessionId,
+        };
+      } else if ((!hasSpecificActivity && evt.activity) || sessionChanged || checkpointChanged) {
+        if (!hasSpecificActivity && evt.activity) {
+          latestActivity = evt.activity;
+        }
+        payload = {
+          activity: hasSpecificActivity ? undefined : evt.activity || undefined,
+          sessionId: discoveredSessionId,
+        };
+      } else {
+        return;
+      }
+
+      if (typeof onProgress !== 'function') {
+        return;
+      }
+
+      const cp = getCheckpointSnapshot();
+      const enrichedPayload = cp
+        ? {
+            ...payload,
+            recentTools: cp.recentTools,
+            touchedFiles: cp.touchedFiles,
+            lastAssistantText: cp.lastAssistantText,
+          }
+        : payload;
+
+      const payloadKey = JSON.stringify(enrichedPayload);
+      if (payloadKey === lastPayloadKey) {
+        return;
+      }
+      const now = Date.now();
+      if (
+        todoChanged ||
+        !evt.isGeneric ||
+        sessionChanged ||
+        checkpointChanged ||
+        !lastReportAt ||
+        now - lastReportAt >= 600
+      ) {
+        lastPayloadKey = payloadKey;
+        lastReportAt = now;
+        try {
+          Promise.resolve(onProgress(enrichedPayload)).catch(() => {});
+        } catch {
+          // 忽略进度上报异常，不影响主执行流程
+        }
+      }
+    };
+
+    const finishWithOutput = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceResolveTimer) clearTimeout(forceResolveTimer);
+      if (streamLineBuf.trim()) {
+        emitProgressLine(streamLineBuf);
+        streamLineBuf = '';
+      }
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      resolve({
+        code,
+        signal,
+        stdout,
+        stderr,
+        timedOut,
+        cancelled,
+        cancelReason,
+        checkpoint: getCheckpointSnapshot(),
+      });
+    };
+
+    const requestCancel = (reason = '用户主动暂停任务') => {
+      if (settled || cancelled) return;
+      cancelled = true;
+      cancelReason = typeof reason === 'string' && reason.trim() ? reason.trim() : '用户主动暂停任务';
+      killProcessTree(child);
+      // 兜底：若子进程关闭事件延迟，2.5s 后强制收尾返回当前已采集断点
+      if (!forceResolveTimer) {
+        forceResolveTimer = setTimeout(() => {
+          finishWithOutput(null, 'SIGTERM');
+        }, 2500);
+        forceResolveTimer.unref();
+      }
+    };
+    if (typeof registerCancel === 'function') {
+      registerCancel(requestCancel);
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      // 兜底：若子孙进程持有句柄导致 close 事件迟迟未触发，2.5s 后强制收尾返回超时诊断
+      forceResolveTimer = setTimeout(() => {
+        finishWithOutput(null, 'SIGKILL');
+      }, 2500);
+      forceResolveTimer.unref();
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= MAX_OUTPUT_BYTES) {
+        stdoutChunks.push(chunk);
+      }
+      streamLineBuf += chunk.toString('utf8');
+      let nl = streamLineBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = streamLineBuf.slice(0, nl);
+        streamLineBuf = streamLineBuf.slice(nl + 1);
+        emitProgressLine(line);
+        nl = streamLineBuf.indexOf('\n');
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= MAX_OUTPUT_BYTES) {
+        stderrChunks.push(chunk);
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceResolveTimer) clearTimeout(forceResolveTimer);
+      if (err && err.code === 'ENOENT') {
+        reject(
+          new Error(
+            `未找到 Claude CLI 可执行文件（${bin}）。请先安装 @anthropic-ai/claude-code 或通过环境变量 CLAUDE_BIN 指定完整路径。`
+          )
+        );
+        return;
+      }
+      reject(
+        new Error(
+          `运行 Claude CLI 失败（${bin}）：${sanitizeSecrets(err?.message || String(err), secrets)}`
+        )
+      );
+    });
+
+    child.on('close', (code, signal) => {
+      finishWithOutput(code, signal);
+    });
+  });
+}
+
+/**
+ * 格式化 Claude 执行结果文本，供 MCP tools/call 返回。
+ */
+function formatClaudeExecutionOutput({
+  resultText,
+  sessionId,
+  model,
+  effort,
+  cwd,
+  durationMs,
+  costUsd,
+  resumed,
+}) {
+  const parts = [];
+  if (resultText && resultText.trim()) {
+    parts.push(resultText.trim());
+  } else {
+    parts.push('（Claude CLI 执行完成，但未返回文本内容。）');
+  }
+
+  const meta = [];
+  meta.push(resumed ? '模式: 会话续跑' : '模式: 新建会话');
+  if (sessionId) meta.push(`session_id: ${sessionId}`);
+  if (model) meta.push(`模型: ${model}`);
+  if (effort) meta.push(`推理档位: ${effort}`);
+  if (cwd) meta.push(`工作目录: ${cwd}`);
+  if (durationMs !== undefined) meta.push(`耗时: ${durationMs} ms`);
+  if (costUsd !== undefined) meta.push(`费用: $${costUsd}`);
+
+  parts.push(`\n---\n${meta.join(' | ')}`);
+  return parts.join('\n');
+}
+
+/**
+ * 解析 Claude CLI 可执行文件路径：
+ * 1. 若显式配置 CLAUDE_BIN，优先使用；
+ * 2. Windows 下自动探测 `%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`，存在则直接调用原生 .exe（避开 .ps1/.cmd 转义问题）；
+ * 3. 其他情况回退为 'claude'（由 PATH 解析）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {(p: string) => boolean} [existsSyncImpl]
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function resolveClaudeBin(
+  env = process.env,
+  existsSyncImpl = fsSync.existsSync,
+  platform = process.platform
+) {
+  if (typeof env?.CLAUDE_BIN === 'string' && env.CLAUDE_BIN.trim()) {
+    return env.CLAUDE_BIN.trim();
+  }
+  if (platform === 'win32' && typeof env?.APPDATA === 'string' && env.APPDATA.trim()) {
+    const candidate = path.join(
+      env.APPDATA.trim(),
+      'npm',
+      'node_modules',
+      '@anthropic-ai',
+      'claude-code',
+      'bin',
+      'claude.exe'
+    );
+    if (existsSyncImpl(candidate)) {
+      return candidate;
+    }
+  }
+  return 'claude';
+}
+
+/**
+ * 截断过长的完整回复以便持久化，保留换行与段落格式。
+ */
+function clipStoredResultText(text, maxChars = MAX_STORED_RESULT_CHARS) {
+  const str = String(text || '').trim();
+  if (!str || str.length <= maxChars) {
+    return str;
+  }
+  return `${str.slice(0, maxChars)}\n...（结果过长，已截断至前 ${maxChars} 字符）`;
+}
+
+/**
+ * 生成零 Token 后台哨兵等待命令（供主控用 run_command 后台休眠等待，干完秒醒）。
+ */
+export function buildWaitTasksCommand(
+  taskIds,
+  { waitScriptPath = DEFAULT_WAIT_TASKS_SCRIPT, tasksFile } = {}
+) {
+  const ids = (Array.isArray(taskIds) ? taskIds : [taskIds])
+    .map((id) => (typeof id === 'string' ? id.trim() : ''))
+    .filter(Boolean);
+  const scriptPosix = String(waitScriptPath || DEFAULT_WAIT_TASKS_SCRIPT).replace(/\\/g, '/');
+  const parts = [`node "${scriptPosix}"`, ...ids];
+  if (tasksFile && path.resolve(tasksFile) !== path.resolve(DEFAULT_TASKS_FILE)) {
+    parts.push(`--store "${String(path.resolve(tasksFile)).replace(/\\/g, '/')}"`);
+  }
+  return parts.join(' ');
+}
+
+/**
+ * 格式化运行中任务的中文状态回执（用于平滑转后台或 claude_task_status 轮询）。
+ */
+export function formatRunningTaskOutput(
+  record,
+  { switchedToBackground = false, waitScriptPath = DEFAULT_WAIT_TASKS_SCRIPT, tasksFile } = {}
+) {
+  const elapsedMs = Math.max(0, Date.now() - Date.parse(record.started_at || '') || record.duration_ms || 0);
+  const elapsedSec = (elapsedMs / 1000).toFixed(1);
+  const waitCmd = buildWaitTasksCommand([record.task_id], { waitScriptPath, tasksFile });
+  const lines = [
+    switchedToBackground
+      ? `任务已转入后台继续运行（未超时、进程正常运行中），避免触发客户端 3 分钟 MCP 超时断线。`
+      : `后台任务仍在运行中。`,
+    `- task_id: ${record.task_id}`,
+    `- status: running | 已耗时: ${elapsedSec}s（超时上限 ${Math.round((record.timeout_ms || DEFAULT_CLAUDE_TIMEOUT_MS) / 60000)} 分钟）`,
+  ];
+  if (record.session_id) {
+    lines.push(`- session_id: ${record.session_id}`);
+  }
+  if (record.role_name || record.model) {
+    lines.push(
+      `- 成员/模型: ${record.role_name ? `${record.role_name} · ` : ''}${record.model || 'default'}${record.effort ? ` (${record.effort})` : ''}`
+    );
+  }
+  if (record.activity) {
+    lines.push(`- 当前阶段: ${record.activity}`);
+  }
+  if (Array.isArray(record.recent_tools) && record.recent_tools.length > 0) {
+    lines.push(`- 最近操作: ${record.recent_tools.join(' → ')}`);
+  }
+  if (Array.isArray(record.touched_files) && record.touched_files.length > 0) {
+    lines.push(`- 已改动文件: ${record.touched_files.join('、')}`);
+  }
+  if (record.last_assistant_text) {
+    lines.push(`- 最新回复摘录: ${record.last_assistant_text}`);
+  }
+  lines.push(
+    `\n下一步（推荐·零 Token 真休眠，任一任务结束 2 秒内自动唤醒）：`,
+    `- 请通过 \`run_command\` 启动后台哨兵（设置 \`WaitMsBeforeAsync: 500\`），启动后**立即结束本轮回合进入真正休眠**（切勿循环调用 \`claude_task_status\` 干等消耗额度）：`,
+    `  \`${waitCmd}\``,
+    `- 若同时派发了多路并行任务，直接把所有运行中的 \`task_id\` 空格拼进同一条命令一次等待即可（默认任一完成即唤醒并自动附带剩余运行中任务的下一轮续等命令；极少数需强制等齐时可加 \`--all\`）。`,
+    `- 后台哨兵完成唤醒你后，再调用 \`claude_task_status({ task_id: "${record.task_id}", wait_ms: 0 })\` 瞬间拉取完整最终回复。`
+  );
+  return lines.join('\n');
+}
+
+/**
+ * 格式化已结束（done / error / timeout）任务的完整查询输出。
+ */
+export function formatFinishedTaskOutput(record) {
+  if (record.status === 'done') {
+    const body =
+      record.result_text && record.result_text.trim()
+        ? record.result_text.trim()
+        : record.formatted_output || '（Claude CLI 执行完成，但未返回文本内容。）';
+    const meta = [
+      `task_id: ${record.task_id}`,
+      'status: done',
+      record.resumed ? '模式: 会话续跑' : '模式: 新建会话',
+    ];
+    if (record.session_id) meta.push(`session_id: ${record.session_id}`);
+    if (record.exit_code !== undefined && record.exit_code !== null) meta.push(`退出码: ${record.exit_code}`);
+    if (record.model) meta.push(`模型: ${record.model}`);
+    if (record.effort) meta.push(`推理档位: ${record.effort}`);
+    if (record.cwd) meta.push(`工作目录: ${record.cwd}`);
+    if (record.duration_ms !== undefined) meta.push(`耗时: ${record.duration_ms} ms`);
+    if (record.cost_usd !== undefined) meta.push(`费用: $${record.cost_usd}`);
+    return `${body}\n\n---\n${meta.join(' | ')}`;
+  }
+
+  if (record.status === 'paused') {
+    const reasonText = record.pause_reason || '任务已按指令暂停，后台进程已安全终止（停止消耗 Token）';
+    const lines = [
+      `后台任务已暂停（status: paused）：${reasonText}`,
+    ];
+    const cpText = formatStructuredCheckpoint(record.checkpoint);
+    if (cpText) {
+      lines.push('', cpText);
+    }
+    if (record.session_id) {
+      lines.push(
+        `\n恢复方式：准备好继续时，直接调用 \`claude_resume({ session_id: "${record.session_id}", cwd: "${String(record.cwd || '').replace(/\\/g, '/')}", prompt: "请从上次暂停处继续完成剩余工作" })\` 即可携带原上下文无缝续跑。`
+      );
+    }
+    const meta = [`task_id: ${record.task_id}`, 'status: paused'];
+    if (record.session_id) meta.push(`session_id: ${record.session_id}`);
+    if (record.model) meta.push(`模型: ${record.model}`);
+    if (record.duration_ms !== undefined) meta.push(`已运行: ${record.duration_ms} ms`);
+    if (record.cwd) meta.push(`工作目录: ${record.cwd}`);
+    lines.push(`\n---\n${meta.join(' | ')}`);
+    return lines.join('\n');
+  }
+
+  const lines = [
+    `后台任务执行未完成（status: ${record.status}）：`,
+    record.error_message || '未知错误',
+  ];
+  const cpText = formatStructuredCheckpoint(record.checkpoint);
+  if (cpText && !String(record.error_message || '').includes('【结构化断点摘要】')) {
+    lines.push('', cpText);
+  }
+  const meta = [`task_id: ${record.task_id}`, `status: ${record.status}`];
+  if (record.session_id) meta.push(`session_id: ${record.session_id}`);
+  if (record.exit_code !== undefined && record.exit_code !== null) meta.push(`退出码: ${record.exit_code}`);
+  if (record.duration_ms !== undefined) meta.push(`耗时: ${record.duration_ms} ms`);
+  if (record.cwd) meta.push(`工作目录: ${record.cwd}`);
+  lines.push(`\n---\n${meta.join(' | ')}`);
+  return lines.join('\n');
+}
+
+/**
+ * 创建 Claude Worker 调度器（便于测试时注入 sessionsFile、tasksFile、env 与自定义进程执行器）。
+ */
+export function createClaudeWorker(options = {}) {
+  const getEnv = options.getEnv || (() => process.env);
+  const envSnapshot = getEnv();
+  const sessionsFile =
+    options.sessionsFile ||
+    (typeof envSnapshot?.MAGPIE_SESSIONS_FILE === 'string' && envSnapshot.MAGPIE_SESSIONS_FILE.trim()
+      ? path.resolve(envSnapshot.MAGPIE_SESSIONS_FILE.trim())
+      : DEFAULT_SESSIONS_FILE);
+  const tasksFile = options.tasksFile || resolveDefaultTasksFile(sessionsFile);
+  const runProcess = options.runProcess || executeClaudeProcess;
+  /** 进程内活跃及近期完成的托管任务表，供 wait_ms 竞态与 claude_task_status 实时查询 */
+  const managedTasks = new Map();
+
+  /**
+   * 同步校验参数并准备 Claude CLI 执行上下文（避免异步转后台后才暴露参数错误）。
+   */
+  async function prepareInvocation({
+    prompt,
+    cwd,
+    sessionId,
+    model,
+    effort,
+    allowedTools,
+    permissionMode,
+    appendSystemPrompt,
+    timeoutMs,
+    resumed,
+  }) {
+    const cleanPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+    if (!cleanPrompt) {
+      throw new Error('参数错误：prompt 为必填项且不能为空。');
+    }
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (resumed && !cleanSessionId) {
+      throw new Error('参数错误：session_id 为必填项且不能为空。');
+    }
+
+    const normalizedEffort = normalizeEffort(effort);
+    const validatedCwd = await validateWorkingDirectory(cwd);
+    const effectiveTimeout =
+      timeoutMs !== undefined ? timeoutMs : DEFAULT_CLAUDE_TIMEOUT_MS;
+
+    const baseEnv = getEnv();
+    const claudeBin = resolveClaudeBin(baseEnv);
+
+    const { env, secrets, settingsOverrideJson } = buildClaudeChildEnv(baseEnv);
+    const effectiveAppendPrompt =
+      appendSystemPrompt && appendSystemPrompt.trim()
+        ? `${appendSystemPrompt.trim()}\n\n${DEFAULT_TODO_GUIDANCE}`
+        : DEFAULT_TODO_GUIDANCE;
+    const args = buildClaudeCliArgs({
+      sessionId: cleanSessionId || undefined,
+      model,
+      effort: normalizedEffort,
+      allowedTools,
+      permissionMode,
+      appendSystemPrompt: effectiveAppendPrompt,
+      settingsOverrideJson,
+      env: baseEnv,
+    });
+
+    return {
+      cleanPrompt,
+      cleanSessionId: cleanSessionId || undefined,
+      normalizedEffort,
+      validatedCwd,
+      effectiveTimeout,
+      claudeBin,
+      env,
+      secrets,
+      args,
+      modelLabel: model && model.trim() ? model.trim() : 'default',
+      rawModel: model && model.trim() ? model.trim() : undefined,
+      resumed: Boolean(resumed),
+    };
+  }
+
+  /**
+   * 执行已校验的 Claude 子进程调用、解析结构化输出与断点并持久化会话记录。
+   */
+  async function executePrepared(prepared, { onProgress, taskId, registerCancel } = {}) {
+    const startedAtMs = Date.now();
+    const proc = await runProcess({
+      bin: prepared.claudeBin,
+      args: prepared.args,
+      cwd: prepared.validatedCwd,
+      env: prepared.env,
+      prompt: prepared.cleanPrompt,
+      timeoutMs: prepared.effectiveTimeout,
+      secrets: prepared.secrets,
+      onProgress,
+      registerCancel,
+    });
+
+    const elapsedMs = Date.now() - startedAtMs;
+    const checkpoint = proc.checkpoint || null;
+
+    if (proc.cancelled) {
+      const pausedSessionId = checkpoint?.sessionId || prepared.cleanSessionId;
+      const pauseReason = proc.cancelReason || '用户主动暂停任务';
+      const pauseSummary = checkpoint?.activity
+        ? `已暂停（停在：${checkpoint.activity}）`
+        : `已暂停：${pauseReason}`;
+      if (pausedSessionId) {
+        await upsertManagedSession(
+          {
+            session_id: pausedSessionId,
+            cwd: prepared.validatedCwd,
+            model: prepared.modelLabel,
+            updated_at: new Date().toISOString(),
+            summary: buildSessionSummary(prepared.cleanPrompt, checkpoint?.lastAssistantText || pauseSummary),
+            last_task_id: taskId,
+            last_status: 'paused',
+            last_duration_ms: elapsedMs,
+          },
+          sessionsFile
+        );
+      }
+      const cpText = formatStructuredCheckpoint(checkpoint);
+      const text = [
+        `后台任务已暂停（进程已安全终止，停止消耗 Token）：${pauseReason}`,
+        cpText ? `\n${cpText}` : '',
+        pausedSessionId
+          ? `\n恢复方式：准备好继续时，使用 \`claude_resume\` 传入 \`session_id: "${pausedSessionId}"\` 即可携带原上下文无缝续跑。`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      return {
+        paused: true,
+        pauseReason,
+        text,
+        resultText: '',
+        sessionId: pausedSessionId,
+        model: prepared.modelLabel,
+        effort: prepared.normalizedEffort,
+        cwd: prepared.validatedCwd,
+        durationMs: elapsedMs,
+        exitCode: proc.code ?? null,
+        checkpoint,
+        summary: pauseSummary,
+      };
+    }
+
+    if (proc.timedOut) {
+      const timeoutSessionId = checkpoint?.sessionId || prepared.cleanSessionId;
+      if (timeoutSessionId) {
+        await upsertManagedSession(
+          {
+            session_id: timeoutSessionId,
+            cwd: prepared.validatedCwd,
+            model: prepared.modelLabel,
+            updated_at: new Date().toISOString(),
+            summary: buildSessionSummary(prepared.cleanPrompt, checkpoint?.lastAssistantText || '执行超时'),
+            last_task_id: taskId,
+            last_status: 'timeout',
+            last_duration_ms: elapsedMs,
+          },
+          sessionsFile
+        );
+      }
+      const diag = buildTimeoutDiagnostic(proc.stderr, proc.stdout, prepared.secrets, checkpoint);
+      const diagSuffix = diag
+        ? diag.startsWith('【结构化断点摘要】')
+          ? `\n\n${diag}`
+          : ` 末尾输出诊断：${diag}`
+        : '';
+      const err = new Error(
+        `Claude CLI 执行超时（超过 ${prepared.effectiveTimeout} ms，工作目录：${prepared.validatedCwd}），已强制终止进程树，可适当调大 timeout_ms 或缩小任务范围。${diagSuffix}`
+      );
+      err.isTimeout = true;
+      err.checkpoint = checkpoint;
+      err.sessionId = timeoutSessionId;
+      err.exitCode = proc.code ?? null;
+      err.durationMs = elapsedMs;
+      throw err;
+    }
+
+    const parsed = parseClaudeJsonOutput(proc.stdout);
+    const safeStderr = sanitizeSecrets(proc.stderr || '', prepared.secrets).trim();
+    const safeResultText = sanitizeSecrets(parsed.resultText || '', prepared.secrets);
+    const finalSessionId = parsed.sessionId || checkpoint?.sessionId || prepared.cleanSessionId;
+
+    if (proc.code !== 0 || parsed.isError) {
+      const reason =
+        safeResultText ||
+        safeStderr ||
+        `退出码 ${proc.code ?? '未知'}${proc.signal ? `（信号 ${proc.signal}）` : ''}`;
+      const cpText = formatStructuredCheckpoint(checkpoint);
+      const err = new Error(`Claude CLI 执行失败：${reason}${cpText ? `\n\n${cpText}` : ''}`);
+      err.checkpoint = checkpoint;
+      err.sessionId = finalSessionId;
+      err.exitCode = proc.code ?? null;
+      err.durationMs = parsed.durationMs ?? elapsedMs;
+      err.resultText = safeResultText;
+      throw err;
+    }
+
+    const durationMs = parsed.durationMs ?? elapsedMs;
+    const storedResultText = clipStoredResultText(safeResultText);
+    if (finalSessionId) {
+      await upsertManagedSession(
+        {
+          session_id: finalSessionId,
+          cwd: prepared.validatedCwd,
+          model: prepared.modelLabel,
+          updated_at: new Date().toISOString(),
+          summary: buildSessionSummary(prepared.cleanPrompt, safeResultText),
+          last_task_id: taskId,
+          last_status: 'done',
+          last_exit_code: proc.code ?? 0,
+          last_duration_ms: durationMs,
+          ...(parsed.costUsd !== undefined ? { last_cost_usd: parsed.costUsd } : {}),
+          ...(storedResultText ? { last_result_text: storedResultText } : {}),
+        },
+        sessionsFile
+      );
+    }
+
+    return {
+      text: formatClaudeExecutionOutput({
+        resultText: safeResultText,
+        sessionId: finalSessionId,
+        model: prepared.rawModel,
+        effort: prepared.normalizedEffort,
+        cwd: prepared.validatedCwd,
+        durationMs,
+        costUsd: parsed.costUsd,
+        resumed: prepared.resumed,
+      }),
+      resultText: safeResultText,
+      sessionId: finalSessionId,
+      model: prepared.modelLabel,
+      effort: prepared.normalizedEffort,
+      cwd: prepared.validatedCwd,
+      durationMs,
+      costUsd: parsed.costUsd,
+      exitCode: proc.code ?? 0,
+      checkpoint,
+      summary: buildSessionSummary(prepared.cleanPrompt, safeResultText),
+    };
+  }
+
+  /**
+   * 内部共用执行逻辑（同步阻塞至完成，供直接调用 run/resume 使用）。
+   */
+  async function invokeClaude(params) {
+    const prepared = await prepareInvocation(params);
+    return executePrepared(prepared, { onProgress: params.onProgress });
+  }
+
+  /**
+   * 启动受托管的后台可执行任务，支持在 waitMs 内同步返回、超期后平滑转后台不报错不断线。
+   */
+  async function startTask({
+    waitMs = DEFAULT_WAIT_MS,
+    roleName,
+    memberId,
+    onProgress,
+    onComplete,
+    ...params
+  } = {}) {
+    const prepared = await prepareInvocation(params);
+    const taskId = `ctask_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const startedAtIso = new Date().toISOString();
+
+    const record = {
+      task_id: taskId,
+      status: 'running',
+      owner_pid: process.pid,
+      resumed: prepared.resumed,
+      cwd: prepared.validatedCwd,
+      model: prepared.modelLabel,
+      effort: prepared.normalizedEffort,
+      role_name: typeof roleName === 'string' && roleName.trim() ? roleName.trim() : undefined,
+      member_id: typeof memberId === 'string' && memberId.trim() ? memberId.trim() : undefined,
+      session_id: prepared.cleanSessionId,
+      timeout_ms: prepared.effectiveTimeout,
+      started_at: startedAtIso,
+      updated_at: startedAtIso,
+      activity: '正在启动任务...',
+      recent_tools: [],
+      touched_files: [],
+      last_assistant_text: '',
+    };
+
+    const entry = {
+      record,
+      settled: false,
+      outcome: null,
+      promise: null,
+      cancelFn: null,
+      pendingCancelReason: null,
+    };
+    managedTasks.set(taskId, entry);
+    await upsertManagedTask({ ...record }, tasksFile);
+
+    const handleProgress = (progress) => {
+      const nowIso = new Date().toISOString();
+      record.updated_at = nowIso;
+      if (progress?.sessionId) record.session_id = progress.sessionId;
+      if (progress?.activity) record.activity = progress.activity;
+      if (Array.isArray(progress?.recentTools)) record.recent_tools = [...progress.recentTools];
+      if (Array.isArray(progress?.touchedFiles)) record.touched_files = [...progress.touchedFiles];
+      if (progress?.lastAssistantText) record.last_assistant_text = progress.lastAssistantText;
+      if (typeof onProgress === 'function') {
+        return onProgress(progress);
+      }
+      return undefined;
+    };
+
+    const runPromise = (async () => {
+      try {
+        const result = await executePrepared(prepared, {
+          onProgress: handleProgress,
+          taskId,
+          registerCancel: (fn) => {
+            entry.cancelFn = fn;
+            if (entry.pendingCancelReason !== null) {
+              fn(entry.pendingCancelReason);
+            }
+          },
+        });
+        const finishedAtIso = new Date().toISOString();
+        if (result?.paused) {
+          record.status = 'paused';
+          record.updated_at = finishedAtIso;
+          record.finished_at = finishedAtIso;
+          record.session_id = result.sessionId || record.session_id;
+          record.duration_ms = result.durationMs;
+          record.exit_code = result.exitCode;
+          record.pause_reason = result.pauseReason || '用户主动暂停任务';
+          record.checkpoint = result.checkpoint || undefined;
+          record.formatted_output = result.text;
+          await upsertManagedTask({ ...record }, tasksFile);
+
+          const outcome = { ok: true, paused: true, taskId, result, record: { ...record } };
+          entry.settled = true;
+          entry.outcome = outcome;
+          if (typeof onComplete === 'function') {
+            await Promise.resolve(onComplete(outcome)).catch(() => {});
+          }
+          return outcome;
+        }
+        record.status = 'done';
+        record.updated_at = finishedAtIso;
+        record.finished_at = finishedAtIso;
+        record.session_id = result.sessionId || record.session_id;
+        record.duration_ms = result.durationMs;
+        record.cost_usd = result.costUsd;
+        record.exit_code = result.exitCode;
+        record.result_text = clipStoredResultText(result.resultText);
+        record.formatted_output = result.text;
+        record.checkpoint = result.checkpoint || undefined;
+        await upsertManagedTask({ ...record }, tasksFile);
+
+        const outcome = { ok: true, taskId, result, record: { ...record } };
+        entry.settled = true;
+        entry.outcome = outcome;
+        if (typeof onComplete === 'function') {
+          await Promise.resolve(onComplete(outcome)).catch(() => {});
+        }
+        return outcome;
+      } catch (err) {
+        const finishedAtIso = new Date().toISOString();
+        const isTimeout = Boolean(err?.isTimeout);
+        record.status = isTimeout ? 'timeout' : 'error';
+        record.updated_at = finishedAtIso;
+        record.finished_at = finishedAtIso;
+        record.session_id = err?.sessionId || record.session_id;
+        record.exit_code = err?.exitCode ?? null;
+        record.duration_ms = err?.durationMs ?? Math.max(0, Date.now() - Date.parse(startedAtIso));
+        record.error_message = err?.message || String(err);
+        if (err?.checkpoint) {
+          record.checkpoint = err.checkpoint;
+        }
+        if (err?.resultText) {
+          record.result_text = clipStoredResultText(err.resultText);
+        }
+        await upsertManagedTask({ ...record }, tasksFile);
+
+        const outcome = { ok: false, taskId, error: err, record: { ...record } };
+        entry.settled = true;
+        entry.outcome = outcome;
+        if (typeof onComplete === 'function') {
+          await Promise.resolve(onComplete(outcome)).catch(() => {});
+        }
+        return outcome;
+      }
+    })();
+
+    entry.promise = runPromise;
+
+    const effectiveWaitMs = typeof waitMs === 'number' && waitMs >= 0 ? waitMs : DEFAULT_WAIT_MS;
+    if (effectiveWaitMs === 0) {
+      return {
+        completed: false,
+        taskId,
+        record: { ...record },
+        text: formatRunningTaskOutput(record, { switchedToBackground: true }),
+      };
+    }
+
+    let timer = null;
+    const waitResult = await Promise.race([
+      runPromise.then((outcome) => ({ kind: 'settled', outcome })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'wait_elapsed' }), effectiveWaitMs);
+      }),
+    ]);
+    if (timer) {
+      clearTimeout(timer);
+    }
+
+    if (waitResult.kind === 'settled') {
+      const { outcome } = waitResult;
+      if (outcome.ok) {
+        return {
+          completed: true,
+          ok: true,
+          paused: Boolean(outcome.paused),
+          taskId,
+          result: outcome.result,
+          record: outcome.record,
+        };
+      }
+      throw outcome.error;
+    }
+
+    return {
+      completed: false,
+      taskId,
+      record: { ...record },
+      text: formatRunningTaskOutput(record, { switchedToBackground: true, tasksFile }),
+    };
+  }
+
+  /**
+   * 主动暂停（安全终止进程树）指定或当前项目全部运行中的后台 Claude 任务，保留 session_id 与结构化断点以便随时续跑。
+   */
+  async function cancelTasks({
+    taskId,
+    sessionId,
+    cwd,
+    roleName,
+    memberId,
+    all = false,
+    reason = '用户主动暂停任务',
+  } = {}) {
+    const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : '';
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const cleanCwd = typeof cwd === 'string' && cwd.trim() ? path.resolve(cwd.trim()) : '';
+    const cleanRole = typeof roleName === 'string' ? roleName.trim() : '';
+    const cleanMemberId = typeof memberId === 'string' ? memberId.trim() : '';
+    const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : '用户主动暂停任务';
+
+    if (!cleanTaskId && !cleanSessionId && !cleanRole && !cleanMemberId && !all) {
+      throw new Error('参数错误：暂停任务需至少提供 task_id、session_id、role_name、member_id 之一，或设置 all: true。');
+    }
+
+    const targets = [];
+    for (const entry of managedTasks.values()) {
+      if (entry.settled || entry.record.status !== 'running') continue;
+      if (cleanTaskId && entry.record.task_id !== cleanTaskId) continue;
+      if (cleanSessionId && entry.record.session_id !== cleanSessionId) continue;
+      if (cleanCwd && !isSameCwd(entry.record.cwd, cleanCwd)) continue;
+      if (cleanMemberId && entry.record.member_id !== cleanMemberId) continue;
+      if (cleanRole && entry.record.role_name !== cleanRole) continue;
+      targets.push(entry);
+    }
+
+    if (targets.length === 0) {
+      return {
+        cancelledCount: 0,
+        tasks: [],
+        text: '当前没有匹配条件且正在运行中的后台 Claude 任务（可能已经完成或尚未启动）。',
+      };
+    }
+
+    for (const entry of targets) {
+      entry.pendingCancelReason = cleanReason;
+      if (typeof entry.cancelFn === 'function') {
+        entry.cancelFn(cleanReason);
+      }
+    }
+
+    // 等待被叫停的进程树干净退出并落盘断点（最多等 3.5 秒）
+    let waitTimer = null;
+    await Promise.race([
+      Promise.allSettled(targets.map((e) => e.promise)),
+      new Promise((resolve) => {
+        waitTimer = setTimeout(resolve, 3500);
+      }),
+    ]);
+    if (waitTimer) {
+      clearTimeout(waitTimer);
+    }
+
+    const pausedRecords = targets.map((e) => ({ ...e.record }));
+    const lines = [
+      `已安全暂停 ${pausedRecords.length} 个运行中的后台任务（进程树已终止，停止消耗 Token，上下文断点已保留）：`,
+    ];
+    for (const rec of pausedRecords) {
+      const parts = [
+        rec.task_id,
+        rec.role_name ? `成员: ${rec.role_name}` : null,
+        rec.model ? `模型: ${rec.model}` : null,
+        `状态: ${rec.status}`,
+        rec.session_id ? `session_id: ${rec.session_id}` : null,
+        rec.activity ? `暂停前阶段: ${rec.activity}` : null,
+      ].filter(Boolean);
+      lines.push(`- ${parts.join(' | ')}`);
+      const cp = formatStructuredCheckpoint(rec.checkpoint);
+      if (cp) {
+        lines.push(cp);
+      }
+    }
+    lines.push('\n后续需要恢复时，直接用对应 `session_id` 调用 `claude_resume` 即可接着往下做。');
+
+    return {
+      cancelledCount: pausedRecords.length,
+      tasks: pausedRecords,
+      text: lines.join('\n'),
+    };
+  }
+
+  /**
+   * 按 task_id 或 session_id 查询后台任务实时状态或完整最终回复；支持可选 waitMs 短等待。
+   */
+  async function getTaskStatus({ taskId, sessionId, waitMs = 0 } = {}) {
+    const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : '';
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!cleanTaskId && !cleanSessionId) {
+      throw new Error('参数错误：task_id 与 session_id 至少需要提供一个。');
+    }
+
+    let entry = cleanTaskId ? managedTasks.get(cleanTaskId) || null : null;
+    if (!entry && cleanSessionId) {
+      for (const candidate of managedTasks.values()) {
+        if (candidate.record.session_id === cleanSessionId) {
+          if (
+            !entry ||
+            Date.parse(candidate.record.started_at || '') >= Date.parse(entry.record.started_at || '')
+          ) {
+            entry = candidate;
+          }
+        }
+      }
+    }
+
+    if (entry && !entry.settled && waitMs > 0) {
+      let timer = null;
+      await Promise.race([
+        entry.promise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+        }),
+      ]);
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+
+    if (entry) {
+      const snapshot = { ...entry.record };
+      return {
+        found: true,
+        record: snapshot,
+        text:
+          snapshot.status === 'running'
+            ? formatRunningTaskOutput(snapshot, { switchedToBackground: false, tasksFile })
+            : formatFinishedTaskOutput(snapshot),
+      };
+    }
+
+    // 回退到磁盘持久化任务表（支持跨重启查历史任务完整回复）
+    const storedTasks = await readManagedTasks(tasksFile);
+    let stored = cleanTaskId
+      ? storedTasks.find((t) => t.task_id === cleanTaskId) || null
+      : storedTasks.find((t) => t.session_id === cleanSessionId) || null;
+
+    if (stored) {
+      if (stored.status === 'running') {
+        // 服务重启后原运行中进程已不可达，标记为中断状态并提示断点
+        stored = {
+          ...stored,
+          status: 'error',
+          error_message:
+            '原后台任务因 MCP 服务进程重启而中断，请结合断点信息使用 claude_resume 续跑或重新派发。',
+        };
+      }
+      return {
+        found: true,
+        record: stored,
+        text: formatFinishedTaskOutput(stored),
+      };
+    }
+
+    // 若仅提供 session_id，再兜底查询 .sessions.json 的末次完整回复
+    if (cleanSessionId) {
+      const sessions = await readManagedSessions(sessionsFile);
+      const sess = sessions.find((s) => s.session_id === cleanSessionId);
+      if (sess) {
+        const fallbackRecord = {
+          task_id: sess.last_task_id || `session:${sess.session_id}`,
+          status: sess.last_status || 'done',
+          resumed: true,
+          cwd: sess.cwd,
+          model: sess.model,
+          session_id: sess.session_id,
+          duration_ms: sess.last_duration_ms,
+          cost_usd: sess.last_cost_usd,
+          exit_code: sess.last_exit_code,
+          result_text: sess.last_result_text || sess.summary || '',
+        };
+        return {
+          found: true,
+          record: fallbackRecord,
+          text: formatFinishedTaskOutput(fallbackRecord),
+        };
+      }
+    }
+
+    return {
+      found: false,
+      record: null,
+      text: cleanTaskId
+        ? `未找到 task_id 为 "${cleanTaskId}" 的任务记录。`
+        : `未找到 session_id 为 "${cleanSessionId}" 的任务记录。`,
+    };
+  }
+
+  /**
+   * 启动新的无头 Claude 会话。
+   */
+  async function run(params) {
+    return invokeClaude({ ...params, resumed: false });
+  }
+
+  /**
+   * 按 session_id 续跑既有 Claude 会话。
+   */
+  async function resume(params) {
+    const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
+    if (!sessionId) {
+      throw new Error('参数错误：session_id 为必填项且不能为空。');
+    }
+    return invokeClaude({ ...params, sessionId, resumed: true });
+  }
+
+  /**
+   * 列出已托管的 Claude 会话（支持按 cwd / session_id 过滤及拉取完整末次回复）。
+   */
+  async function listSessions({ cwd, sessionId, includeLastResult = false } = {}) {
+    const sessions = await readManagedSessions(sessionsFile);
+    let filtered = sessions;
+    let normalizedFilter = '';
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+
+    if (cwd !== undefined && String(cwd).trim() !== '') {
+      normalizedFilter = path.resolve(String(cwd).trim());
+      filtered = filtered.filter((item) => isSameCwd(item.cwd, normalizedFilter));
+    }
+    if (cleanSessionId) {
+      filtered = filtered.filter((item) => item.session_id === cleanSessionId);
+    }
+
+    if (filtered.length === 0) {
+      if (cleanSessionId) {
+        return `未找到 session_id 为 ${cleanSessionId} 的托管 Claude 会话记录。`;
+      }
+      return normalizedFilter
+        ? `工作目录 ${normalizedFilter} 下暂无已托管的 Claude 会话记录。`
+        : '当前暂无已托管的 Claude 会话记录。';
+    }
+
+    const lines = [
+      cleanSessionId
+        ? `托管 Claude 会话详情（${cleanSessionId}）：`
+        : normalizedFilter
+          ? `工作目录 ${normalizedFilter} 下的托管 Claude 会话（共 ${filtered.length} 条）：`
+          : `已托管的 Claude 会话（共 ${filtered.length} 条）：`,
+    ];
+    for (const item of filtered) {
+      const extraMeta = [];
+      if (item.last_status) extraMeta.push(`末次状态: ${item.last_status}`);
+      if (item.last_duration_ms !== undefined) extraMeta.push(`耗时: ${item.last_duration_ms} ms`);
+      if (item.last_cost_usd !== undefined) extraMeta.push(`费用: $${item.last_cost_usd}`);
+      if (item.last_task_id) extraMeta.push(`task_id: ${item.last_task_id}`);
+      const metaSuffix = extraMeta.length > 0 ? ` | ${extraMeta.join(' | ')}` : '';
+      lines.push(
+        `- ${item.session_id} | 模型: ${item.model || 'default'} | 目录: ${item.cwd} | 更新: ${item.updated_at}${metaSuffix}${item.summary ? ` | 摘要: ${item.summary}` : ''}`
+      );
+      if (includeLastResult || cleanSessionId) {
+        const fullText = item.last_result_text || item.summary || '（暂无完整回复记录）';
+        lines.push(`  【末次完整回复】\n${fullText}`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  return {
+    run,
+    resume,
+    startTask,
+    getTaskStatus,
+    cancelTasks,
+    listSessions,
+    sessionsFile,
+    tasksFile,
+  };
+}

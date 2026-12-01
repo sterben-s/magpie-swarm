@@ -1,0 +1,16 @@
+{
+  "name": "magpie-swarm-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained MCP App UI for Magpie Swarm",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
