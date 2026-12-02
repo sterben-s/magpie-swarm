@@ -15,6 +15,13 @@ export interface SwarmTodoItem {
   status: string;
 }
 
+export interface SwarmMemberLogItem {
+  kind: 'task' | 'say' | 'tool' | 'result' | 'status';
+  at: string;
+  text?: string;
+  actions?: string[];
+}
+
 export interface SwarmMember {
   id: string;
   name: string;
@@ -28,6 +35,7 @@ export interface SwarmMember {
   stepIndex?: number;
   stepTotal?: number;
   todos?: SwarmTodoItem[];
+  sessionLog?: SwarmMemberLogItem[];
   activity?: string;
   archived?: boolean;
   lastActiveAt: string;
@@ -177,6 +185,36 @@ export function normalizeSnapshot(raw: unknown): SwarmSnapshot {
                 }))
                 .filter((t) => t.text)
                 .slice(0, 20)
+            : undefined,
+          sessionLog: Array.isArray(item.sessionLog)
+            ? item.sessionLog
+                .filter(isRecord)
+                .map((entry): SwarmMemberLogItem | null => {
+                  const kind = asString(entry.kind, '');
+                  if (
+                    kind !== 'task' &&
+                    kind !== 'say' &&
+                    kind !== 'tool' &&
+                    kind !== 'result' &&
+                    kind !== 'status'
+                  ) {
+                    return null;
+                  }
+                  const at = asString(entry.at, '');
+                  if (kind === 'tool') {
+                    const actions = Array.isArray(entry.actions)
+                      ? entry.actions
+                          .map((act) => (typeof act === 'string' ? act.trim() : ''))
+                          .filter(Boolean)
+                          .slice(0, 20)
+                      : [];
+                    return actions.length > 0 ? { kind: 'tool', at, actions } : null;
+                  }
+                  const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+                  return text ? { kind, at, text } : null;
+                })
+                .filter((entry): entry is SwarmMemberLogItem => entry !== null)
+                .slice(-32)
             : undefined,
           activity: typeof item.activity === 'string' && item.activity ? item.activity : undefined,
           archived: item.archived === true ? true : undefined,

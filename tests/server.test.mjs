@@ -24,10 +24,12 @@ import {
   createClaudeWorker,
   createTodoProgressTracker,
   DEFAULT_WAIT_TASKS_SCRIPT,
+  extractAssistantSayText,
   extractStepPlanFromText,
   extractStreamProgressEvent,
   formatRunningTaskOutput,
   parseClaudeJsonOutput,
+  resolveAutoCompactWindow,
   resolveClaudeBin,
   resolveEffectivePermissionMode,
   readManagedSessions,
@@ -699,8 +701,12 @@ if (stdinPrompt.includes('sleep-timeout')) {
     assert.equal(invocations[0].ANTHROPIC_AUTH_TOKEN, 'magpie-local');
     assert.equal(invocations[0].stdinPrompt, '生成首页组件');
     assert.ok(invocations[0].args.includes('-p'));
-    assert.ok(!invocations[0].args.includes('--settings'));
-    assert.ok(!JSON.stringify(invocations[0].args).includes('magpie-local'));
+    const settingsIdx = invocations[0].args.indexOf('--settings');
+    assert.ok(settingsIdx >= 0);
+    const parsedSettings = JSON.parse(invocations[0].args[settingsIdx + 1]);
+    assert.equal(parsedSettings.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:3425');
+    assert.equal(parsedSettings.env.ANTHROPIC_AUTH_TOKEN, 'magpie-local');
+    assert.equal(parsedSettings.env.ANTHROPIC_API_KEY, '');
     assert.ok(invocations[0].args.includes('--allowedTools'));
     assert.ok(invocations[0].args.includes('Read,Edit,Bash'));
     assert.ok(invocations[0].args.includes('--permission-mode'));
@@ -2118,8 +2124,10 @@ setTimeout(() => {
     const doneMem = afterRun.members.find((m) => m.name === '流式探查');
     assert.equal(doneMem.status, 'idle');
     assert.equal(doneMem.activity, undefined);
-    assert.equal(doneMem.stepIndex, 2);
+    // 任务正常完工后，步骤进度自动全部收敛为已完成（3/3 全部绿勾）
+    assert.equal(doneMem.stepIndex, 3);
     assert.equal(doneMem.stepTotal, 3);
+    assert.ok(Array.isArray(doneMem.todos) && doneMem.todos.every((item) => item.status === 'completed'));
     // 验证看板 feed.detail 保留完整派工长文（含换行与尾部锚点，不再被截断为 180 字）
     const dispatchFeed = afterRun.feed.find((f) => f.type === 'dispatch' && f.detail);
     assert.ok(dispatchFeed);
@@ -3853,7 +3861,7 @@ test(`${SPRINT} 安装检查锚定实际网关，重装备份旧配置并保留�
   assert.equal((await runNode([INSTALL_SCRIPT, '--help'])).code, 0);
 });
 
-test(`${SPRINT} 本机认证仅经子进程环境传递，外部密钥与 Magpie 隔离`, async (t) => {
+test(`${SPRINT} 路由通过 --settings 强制隔离外部网关与密钥，结果与持久化严格脱敏`, async (t) => {
   const dir = await testDirectory(t);
   const key = 'fixture-magpie-key';
   const externalKey = 'fixture-external-key';
@@ -3870,13 +3878,23 @@ test(`${SPRINT} 本机认证仅经子进程环境传递，外部密钥与 Magpie
   assert.equal(invocation.env.ANTHROPIC_AUTH_TOKEN, key);
   assert.equal(invocation.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(invocation.env.MAGPIE_API_KEY, undefined);
-  assert.doesNotMatch(JSON.stringify(invocation.args), /--settings|fixture-(magpie|external)/);
+  const settingsIdx = invocation.args.indexOf('--settings');
+  assert.ok(settingsIdx >= 0, '必须通过 --settings 强制覆盖 ~/.claude/settings.json 中的外部网关配置');
+  const parsedSettings = JSON.parse(invocation.args[settingsIdx + 1]);
+  assert.equal(parsedSettings.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:3425');
+  assert.equal(parsedSettings.env.ANTHROPIC_AUTH_TOKEN, key);
+  assert.equal(parsedSettings.env.ANTHROPIC_API_KEY, '');
+  assert.doesNotMatch(JSON.stringify(invocation.args), /fixture-external/);
   assert.equal(result.resultText, '[REDACTED] [REDACTED]');
   assert.equal((await readManagedSessions(worker.sessionsFile))[0].last_result_text, '[REDACTED] [REDACTED]');
   assert.equal(buildClaudeChildEnv({ ANTHROPIC_API_KEY: externalKey }).env.ANTHROPIC_AUTH_TOKEN, 'magpie-local');
   const explicit = buildClaudeChildEnv({ ANTHROPIC_BASE_URL: 'https://api.example.test', ANTHROPIC_API_KEY: externalKey });
   assert.equal(explicit.env.ANTHROPIC_API_KEY, externalKey);
   assert.equal(explicit.env.ANTHROPIC_AUTH_TOKEN, undefined);
+  const explicitSettings = JSON.parse(explicit.settingsOverrideJson);
+  assert.equal(explicitSettings.env.ANTHROPIC_BASE_URL, 'https://api.example.test');
+  assert.equal(explicitSettings.env.ANTHROPIC_API_KEY, externalKey);
+  assert.equal(explicitSettings.env.ANTHROPIC_AUTH_TOKEN, '');
 });
 
 test(`${SPRINT} 三种工具的成功结果与看板先脱敏再裁剪，MCP 版本来自包`, async (t) => {
@@ -4302,4 +4320,151 @@ test(`${SPRINT} 复验：真实 stdio 退出清理进程树，隔离注入的流
   stdin.end();
   await ended;
   assert.equal(shutdowns, 0);
+});
+
+test('成员只读会话流：采集模型中途人话、合并工具胶囊并在完工时将所有步骤收敛为已完成', async (t) => {
+  const secret = 'sk-test-sessionlog-secret-999';
+  const rawAssistant = [
+    '[步骤计划]',
+    '1. 核对配置文件',
+    '2. 修改核心逻辑',
+    '3. 运行全量回归',
+    '',
+    '[步骤 1/3] 正在核对配置文件',
+    `我先检查一遍配置路径，确认没有泄漏 ${secret}。`,
+  ].join('\n');
+
+  const cleanedSay = extractAssistantSayText(rawAssistant, [secret]);
+  assert.ok(cleanedSay.includes('我先检查一遍配置路径'));
+  assert.ok(!cleanedSay.includes('[步骤计划]'));
+  assert.ok(!cleanedSay.includes('[步骤 1/3]'));
+  assert.ok(!cleanedSay.includes(secret));
+
+  const streamEvent = extractStreamProgressEvent(
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: '[步骤 2/3] 修改核心逻辑\n已经定位到根因，准备动手改两处边界判断。' },
+          { type: 'tool_use', name: 'Read', input: { file_path: 'src/demo.mjs' } },
+        ],
+      },
+    }),
+    []
+  );
+  assert.equal(streamEvent.assistantSay, '已经定位到根因，准备动手改两处边界判断。');
+  assert.equal(streamEvent.toolActions.length, 1);
+  assert.equal(streamEvent.toolActions[0].summary, 'Read: src/demo.mjs');
+
+  const retryEvent = extractStreamProgressEvent(
+    JSON.stringify({
+      type: 'system',
+      subtype: 'api_error',
+      retryAttempt: 4,
+      maxRetries: 10,
+      retryInMs: 4063,
+      error: { status: 503, message: '503 The requested model is temporarily unavailable.' },
+    }),
+    []
+  );
+  assert.equal(retryEvent.isGeneric, false);
+  assert.match(retryEvent.activity, /上游接口 503 异常/);
+  assert.match(retryEvent.activity, /模型暂时不可用/);
+  assert.match(retryEvent.activity, /4\/10/);
+  assert.equal(retryEvent.statusNotice, retryEvent.activity);
+
+  const compactEvent = extractStreamProgressEvent(
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary' }),
+    []
+  );
+  assert.equal(compactEvent.isGeneric, false);
+  assert.match(compactEvent.activity, /自动压缩整理/);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-sessionlog-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+  const store = createSwarmStore({
+    stateFile: path.join(tmpDir, 'swarm-state.json'),
+    defaultCwd: tmpDir,
+  });
+
+  const ctx = await store.startDispatch({
+    harness: 'claude-cli',
+    model: 'codex/gpt-6.2-sol',
+    roleName: '研发小狗',
+    title: '修复边界判断',
+    promptPreview: '请修复 src/demo.mjs 的两处边界判断并补充测试',
+    cwd: tmpDir,
+  });
+
+  await store.updateDispatchProgress(ctx, {
+    stepIndex: 2,
+    stepTotal: 2,
+    todos: [
+      { text: '核对源码', status: 'completed' },
+      { text: '修改边界判断并跑测试', status: 'in_progress' },
+    ],
+    activity: '编辑 demo.mjs',
+    streamLog: [
+      { kind: 'say', at: '2026-12-02T00:00:01.000Z', text: '我先读一下 demo.mjs。' },
+      { kind: 'tool', at: '2026-12-02T00:00:02.000Z', actions: ['读取 demo.mjs', '编辑 demo.mjs'] },
+      { kind: 'say', at: '2026-12-02T00:00:03.000Z', text: '改好了，现在跑一下单测验证。' },
+    ],
+  });
+
+  let snap = await store.getSnapshot({ cwd: tmpDir });
+  let member = snap.members.find((m) => m.id === ctx.memberId);
+  assert.ok(Array.isArray(member.sessionLog));
+  assert.deepEqual(
+    member.sessionLog.map((e) => e.kind),
+    ['task', 'say', 'tool', 'say']
+  );
+  assert.deepEqual(member.sessionLog[2].actions, ['读取 demo.mjs', '编辑 demo.mjs']);
+
+  await store.finishDispatch(ctx, {
+    ok: true,
+    summary: '已完成两处边界判断修复，单测全部通过。',
+  });
+
+  snap = await store.getSnapshot({ cwd: tmpDir });
+  member = snap.members.find((m) => m.id === ctx.memberId);
+  assert.equal(member.status, 'idle');
+  assert.equal(member.stepIndex, 2);
+  assert.equal(member.stepTotal, 2);
+  assert.deepEqual(
+    member.todos.map((item) => item.status),
+    ['completed', 'completed']
+  );
+  assert.equal(member.sessionLog.at(-1)?.kind, 'result');
+  assert.ok(member.sessionLog.at(-1)?.text.includes('已完成两处边界判断修复'));
+});
+
+test('自动压缩窗口 --autocompact：第三方路由模型按窗口注入，原生别名不干预且支持环境变量覆盖', () => {
+  assert.equal(resolveAutoCompactWindow('codex/gpt-6.2-sol', {}), '272000');
+  assert.equal(resolveAutoCompactWindow('workbuddy/deepseek-v4.1-flash', {}), '380000');
+  assert.equal(resolveAutoCompactWindow('workbuddy/glm-5.4', {}), '380000');
+  assert.equal(resolveAutoCompactWindow('custom/other-model', {}), '200000');
+  assert.equal(resolveAutoCompactWindow('claude-sonnet-4-5', {}), undefined);
+  assert.equal(resolveAutoCompactWindow('mythos-magpie-6350530076', {}), undefined);
+  assert.equal(resolveAutoCompactWindow(undefined, {}), undefined);
+
+  // 环境变量覆盖（数字、k 简写、auto、off 及低于 100k 非法值回退）
+  assert.equal(resolveAutoCompactWindow('codex/gpt-6.2-sol', { CLAUDE_AUTOCOMPACT_WINDOW: '240k' }), '240000');
+  assert.equal(resolveAutoCompactWindow('codex/gpt-6.2-sol', { CLAUDE_AUTOCOMPACT_WINDOW: 'auto' }), 'auto');
+  assert.equal(resolveAutoCompactWindow('codex/gpt-6.2-sol', { CLAUDE_AUTOCOMPACT_WINDOW: 'off' }), undefined);
+  assert.equal(resolveAutoCompactWindow('codex/gpt-6.2-sol', { CLAUDE_AUTOCOMPACT_WINDOW: '50000' }), '272000');
+
+  const codexArgs = buildClaudeCliArgs({ model: 'codex/gpt-6.2-sol', env: {} });
+  assert.equal(codexArgs[codexArgs.indexOf('--autocompact') + 1], '272000');
+
+  const dsArgs = buildClaudeCliArgs({ model: 'workbuddy/deepseek-v4.1-flash', env: {} });
+  assert.equal(dsArgs[dsArgs.indexOf('--autocompact') + 1], '380000');
+
+  const nativeArgs = buildClaudeCliArgs({ model: 'claude-sonnet-4-5', env: {} });
+  assert.equal(nativeArgs.includes('--autocompact'), false);
+
+  const disabledArgs = buildClaudeCliArgs({
+    model: 'codex/gpt-6.2-sol',
+    env: { CLAUDE_AUTOCOMPACT_WINDOW: 'off' },
+  });
+  assert.equal(disabledArgs.includes('--autocompact'), false);
 });

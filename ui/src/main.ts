@@ -66,6 +66,11 @@ const uiState: UiViewState = {
   errorMessage: '',
   expandedFeedIds: new Set<string>(),
   expandedMemberIds: new Set<string>(),
+  inspectMemberId: null,
+  memberStepsOpen: true,
+  memberHistoryOpen: false,
+  expandedToolKeys: new Set<string>(),
+  expandedTaskPrompt: false,
   threadOpenOverrides: new Map<string, boolean>(),
   threadsSectionOpen: true,
   runningExpanded: true,
@@ -147,6 +152,11 @@ function resetTransientFilters(clearExpanded: boolean): void {
   uiState.selectedNodeId = null;
   uiState.overviewMemberFilter = null;
   uiState.boardChipFilter = '';
+  uiState.inspectMemberId = null;
+  uiState.memberStepsOpen = true;
+  uiState.memberHistoryOpen = false;
+  uiState.expandedToolKeys.clear();
+  uiState.expandedTaskPrompt = false;
   if (clearExpanded) {
     uiState.expandedFeedIds.clear();
     uiState.expandedMemberIds.clear();
@@ -243,6 +253,8 @@ function render(): void {
   );
   const graphViewport = root.querySelector('#hv-view');
   const graphScroll = graphViewport ? [graphViewport.scrollLeft, graphViewport.scrollTop] as const : null;
+  const hadMemberSession = Boolean(root.querySelector('.o2-cs-page'));
+  const prevPageScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
 
   uiState.containerWidth = measureAvailableWidth();
   root.innerHTML = renderApp(getActiveSnapshot(), uiState);
@@ -266,6 +278,9 @@ function render(): void {
     list.scrollTop = stepScroll.get(list.dataset.memberId) ?? 0;
   });
   if (graphScroll) root.querySelector('#hv-view')?.scrollTo(...graphScroll);
+  if (hadMemberSession && root.querySelector('.o2-cs-page') && typeof window !== 'undefined') {
+    window.scrollTo({ top: prevPageScrollY });
+  }
   const nextFocus = selector ? root.querySelector<HTMLElement | SVGElement>(selector) : null;
   nextFocus?.focus({ preventScroll: true });
   if (nextFocus instanceof HTMLInputElement && selection) nextFocus.setSelectionRange(...selection);
@@ -551,6 +566,12 @@ function bindEvents(): void {
     const tabBtn = target.closest<HTMLElement>('[data-tab]');
     if (tabBtn) {
       const nextTab = tabBtn.dataset.tab as TabId | undefined;
+      if (nextTab === 'roster' && uiState.activeTab === 'roster' && uiState.inspectMemberId) {
+        uiState.inspectMemberId = null;
+        uiState.manualCopyMemberId = null;
+        render();
+        return;
+      }
       if (nextTab && nextTab !== uiState.activeTab) {
         uiState.activeTab = nextTab;
         uiState.confirmation = null;
@@ -760,6 +781,51 @@ function bindEvents(): void {
           render();
         }
         break;
+      case 'open-member-session': {
+        const memberId = actionEl.dataset.memberId;
+        if (memberId) {
+          uiState.inspectMemberId = memberId;
+          uiState.memberStepsOpen = true;
+          uiState.memberHistoryOpen = false;
+          uiState.expandedTaskPrompt = false;
+          uiState.expandedToolKeys.clear();
+          uiState.manualCopyMemberId = null;
+          render();
+          if (typeof window !== 'undefined') window.scrollTo({ top: 0 });
+        }
+        break;
+      }
+      case 'close-member-session':
+        if (uiState.inspectMemberId !== null) {
+          uiState.inspectMemberId = null;
+          uiState.manualCopyMemberId = null;
+          render();
+        }
+        break;
+      case 'toggle-member-steps':
+        uiState.memberStepsOpen = !uiState.memberStepsOpen;
+        render();
+        break;
+      case 'toggle-member-history':
+        uiState.memberHistoryOpen = !uiState.memberHistoryOpen;
+        render();
+        break;
+      case 'toggle-task-prompt':
+        uiState.expandedTaskPrompt = !uiState.expandedTaskPrompt;
+        render();
+        break;
+      case 'toggle-tool-group': {
+        const toolKey = actionEl.dataset.toolKey;
+        if (toolKey) {
+          if (uiState.expandedToolKeys.has(toolKey)) {
+            uiState.expandedToolKeys.delete(toolKey);
+          } else {
+            uiState.expandedToolKeys.add(toolKey);
+          }
+          render();
+        }
+        break;
+      }
       case 'toggle-member-detail': {
         const memberId = actionEl.dataset.memberId;
         if (memberId) {
@@ -972,10 +1038,19 @@ function bindEvents(): void {
 
   root.addEventListener('keydown', (event) => {
     if (disposed) return;
-    if (event.key === 'Escape' && uiState.confirmation) {
-      event.preventDefault();
-      dismissConfirmation();
-      return;
+    if (event.key === 'Escape') {
+      if (uiState.confirmation) {
+        event.preventDefault();
+        dismissConfirmation();
+        return;
+      }
+      if (uiState.activeTab === 'roster' && uiState.inspectMemberId) {
+        event.preventDefault();
+        uiState.inspectMemberId = null;
+        uiState.manualCopyMemberId = null;
+        render();
+        return;
+      }
     }
     if (event.key !== 'Enter' && event.key !== ' ') return;
     const target = event.target as Element | null;

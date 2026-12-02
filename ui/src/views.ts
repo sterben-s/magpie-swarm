@@ -9,6 +9,7 @@ import {
   SwarmEdge,
   SwarmFeedItem,
   SwarmMember,
+  SwarmMemberLogItem,
   SwarmSnapshot,
   SwarmTask,
   TabId,
@@ -49,6 +50,11 @@ export interface UiViewState {
   errorMessage: string;
   expandedFeedIds: Set<string>;
   expandedMemberIds: Set<string>;
+  inspectMemberId: string | null;
+  memberStepsOpen: boolean;
+  memberHistoryOpen: boolean;
+  expandedToolKeys: Set<string>;
+  expandedTaskPrompt: boolean;
   threadOpenOverrides: Map<string, boolean>;
   threadsSectionOpen: boolean;
   runningExpanded: boolean;
@@ -1155,12 +1161,105 @@ function isRetiredOrStaleIssue(m: SwarmMember, snapshot: SwarmSnapshot): boolean
   });
 }
 
+/**
+ * 对只读会话流里的自然语言段落做轻量安全排版（先做 HTML 转义，再识别行内代码与加粗）。
+ */
+function formatSessionRichText(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return '';
+  const paragraphs = normalized.split(/\n{2,}/).filter((p) => p.trim().length > 0);
+  return paragraphs
+    .map((para) => {
+      let safe = escapeHtml(para.trim());
+      safe = safe.replace(/`([^`\n]{1,120})`/g, '<code class="o2-cs-code">$1</code>');
+      safe = safe.replace(/\*\*([^*\n]{1,120})\*\*/g, '<strong>$1</strong>');
+      safe = safe.replace(/\n/g, '<br>');
+      return `<p>${safe}</p>`;
+    })
+    .join('');
+}
+
+/**
+ * 将单条工具摘要美化为更顺眼的中文前缀（兼容 Claude CLI 原生 Read/Edit/Bash/Grep 等名称）。
+ */
+function formatSingleToolAction(act: string): string {
+  const s = act.trim();
+  if (/^(?:Read|View|NotebookRead)\s*:\s*/i.test(s)) return `读 ${s.replace(/^(?:Read|View|NotebookRead)\s*:\s*/i, '')}`;
+  if (/^(?:Edit|MultiEdit|Write|NotebookEdit)\s*:\s*/i.test(s)) return `改 ${s.replace(/^(?:Edit|MultiEdit|Write|NotebookEdit)\s*:\s*/i, '')}`;
+  if (/^(?:Bash|PowerShell|Shell)\s*:\s*/i.test(s)) return `跑 ${s.replace(/^(?:Bash|PowerShell|Shell)\s*:\s*/i, '')}`;
+  if (/^(?:Grep|Glob|LS|Search|WebSearch|WebFetch)\s*:\s*/i.test(s)) return `查 ${s.replace(/^(?:Grep|Glob|LS|Search|WebSearch|WebFetch)\s*:\s*/i, '')}`;
+  return s;
+}
+
+/**
+ * 将连续的工具调用列表聚合为一行易读的胶囊摘要（点击后再展开每条具体动作）。
+ */
+function summarizeToolGroup(actions: string[]): string {
+  if (actions.length === 0) return '执行工具操作';
+  if (actions.length === 1) return truncateEnd(formatSingleToolAction(actions[0]), 44);
+  let reads = 0;
+  let edits = 0;
+  let runs = 0;
+  let searches = 0;
+  let others = 0;
+  for (const act of actions) {
+    if (/^(读取|读\s|查看文件|Read\b|View\b|NotebookRead\b)/i.test(act)) reads += 1;
+    else if (/^(编辑|修改|写入|新建|删除|改\s|Edit\b|MultiEdit\b|Write\b|NotebookEdit\b)/i.test(act)) edits += 1;
+    else if (/^(运行命令|执行命令|运行|跑\s|终端|Bash\b|PowerShell\b|Shell\b)/i.test(act)) runs += 1;
+    else if (/^(搜索|查找|检索|列出|查\s|Grep\b|Glob\b|LS\b|Search\b|WebSearch\b|WebFetch\b)/i.test(act)) searches += 1;
+    else others += 1;
+  }
+  const parts: string[] = [];
+  if (reads > 0) parts.push(`读 ${reads} 个文件`);
+  if (edits > 0) parts.push(`改 ${edits} 处`);
+  if (runs > 0) parts.push(`跑 ${runs} 次命令`);
+  if (searches > 0) parts.push(`查 ${searches} 次`);
+  if (others > 0) parts.push(`${others} 项操作`);
+  return parts.length > 0 ? parts.join(' · ') : `执行 ${actions.length} 项工具操作`;
+}
+
+/**
+ * 兼容尚未采集到 sessionLog 的老成员或总控节点，用既有任务数据拼出可读的兜底会话流。
+ */
+function buildFallbackSessionLog(
+  m: SwarmMember,
+  isCoord: boolean,
+  kind: 'working' | 'error' | 'blocked' | 'paused' | 'idle',
+  latestTask: SwarmTask | undefined,
+  pausedActivity: string
+): SwarmMemberLogItem[] {
+  const items: SwarmMemberLogItem[] = [];
+  if (isCoord) {
+    if (m.activity) {
+      items.push({ kind: 'say', at: m.lastActiveAt || '', text: m.activity });
+    }
+    return items;
+  }
+  const promptText = (latestTask?.promptPreview || latestTask?.title || '').trim();
+  if (promptText) {
+    items.push({ kind: 'task', at: latestTask?.startedAt || m.lastActiveAt || '', text: promptText });
+  }
+  if (kind === 'paused') {
+    const pauseText = [pausedActivity, latestTask?.summary].filter(Boolean).join('\n');
+    if (pauseText) {
+      items.push({ kind: 'status', at: latestTask?.finishedAt || m.lastActiveAt || '', text: pauseText });
+    }
+  } else if (latestTask?.summary) {
+    items.push({
+      kind: kind === 'error' || kind === 'blocked' ? 'status' : 'result',
+      at: latestTask.finishedAt || m.lastActiveAt || '',
+      text: latestTask.summary,
+    });
+  }
+  return items;
+}
+
 function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
   const q = state.rosterQuery.trim().toLowerCase();
   const matches = (m: SwarmMember) => {
     if (!q) return true;
     const cleanName = getCleanMemberName(m);
-    const hay = `${m.id} ${cleanName} ${m.name} ${m.role} ${m.harness} ${m.model} ${m.sessionId || ''} ${m.cwd || ''} ${m.activity || ''}`.toLowerCase();
+    const hay = `${m.id} ${cleanName} ${m.name} ${m.role} ${m.harness} ${m.model} ${m.activity || ''}`.toLowerCase();
     return hay.includes(q);
   };
 
@@ -1181,6 +1280,298 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
     return kind !== 'working' && normalizeTaskState(latestTask?.state) === 'paused' ? 'paused' : kind;
   };
   const isRetired = (m: SwarmMember) => m.archived || (getRosterKind(m) !== 'paused' && isRetiredOrStaleIssue(m, snapshot));
+  const mutationDisabled = state.isMutating || state.demoMode || !snapshot.currentProject?.key;
+
+  // 方案 B：若已点进某只小狗，整个成员页切换为该小狗的专属只读 Claude 会话视图
+  const inspectedMember = state.inspectMemberId
+    ? snapshot.members.find((m) => m.id === state.inspectMemberId) || null
+    : null;
+  if (inspectedMember) {
+    const m = inspectedMember;
+    const isCoord = m.id === coord?.id;
+    const retired = isRetired(m);
+    const rawKind = getRosterKind(m);
+    const kind = retired ? 'idle' : rawKind;
+    const isPaused = kind === 'paused';
+    const cleanName = getCleanMemberName(m);
+    const sp = resolveDogSpec(m.id, cleanName, m.model, m.harness);
+    const dotCls = kind === 'error' ? 'needs_you' : kind === 'idle' ? '' : kind;
+    const labels = { working: '工作中', error: '异常', blocked: '阻塞', paused: '已暂停', idle: '待命' };
+    const classes = { working: 'info', error: 'bad', blocked: 'warn', paused: 'paused', idle: 'idle' };
+    const statLabel = retired ? (rawKind === 'error' ? '历史异常' : '已归档') : labels[kind];
+    const statCls = classes[kind];
+
+    const memberTasks = tasksByMember.get(m.id) ?? [];
+    const latestTask =
+      kind === 'working'
+        ? memberTasks.find((task) => normalizeTaskState(task.state) === 'working') || memberTasks[0]
+        : memberTasks[0];
+    const todoList = m.todos ?? [];
+    const pausedTask = isPaused ? latestTask : undefined;
+    const resumeCommand = pausedTask ? getResumeCommand(pausedTask, m, memberTasks, snapshot.currentProject?.cwd) : '';
+    const liveActivity = !retired && kind === 'working' ? (m.activity || '').trim() : '';
+    const hasTodoSteps =
+      !retired &&
+      typeof m.stepTotal === 'number' &&
+      m.stepTotal > 0 &&
+      typeof m.stepIndex === 'number' &&
+      m.stepIndex > 0;
+    const allStepsDone = todoList.length > 0 && todoList.every((t) => t.status === 'completed');
+    const activeTodo = todoList.find((t) => t.status === 'in_progress');
+    const pausedTodoIndex = todoList.findIndex((todo) => todo.status === 'in_progress');
+    const pausedStep = pausedTodoIndex >= 0 ? todoList[pausedTodoIndex].text : todoList[(m.stepIndex ?? 0) - 1]?.text;
+    const pausedPosition = hasTodoSteps
+      ? `停在步骤 ${m.stepIndex}/${m.stepTotal}`
+      : pausedTodoIndex >= 0
+        ? `停在第 ${pausedTodoIndex + 1} 步`
+        : '已暂停任务';
+    const pausedActivity = pausedStep ? `${pausedPosition} · ${pausedStep}` : pausedPosition;
+    const canInlinePause = !isCoord && !retired && kind === 'working';
+
+    // 顶部可折叠工作步骤栏
+    const stepsPreview = allStepsDone
+      ? '已全部完成'
+      : activeTodo
+        ? truncateEnd(activeTodo.text, 34)
+        : todoList[0]
+          ? truncateEnd(todoList[0].text, 34)
+          : '';
+    const stepsCountText = hasTodoSteps
+      ? `${m.stepIndex}/${m.stepTotal}`
+      : `${todoList.filter((t) => t.status === 'completed').length}/${todoList.length}`;
+    const stepsCardHtml =
+      todoList.length > 0
+        ? `<section class="o2-cs-steps ${state.memberStepsOpen ? 'open' : ''} ${allStepsDone ? 'all-done' : ''}">
+            <button type="button" class="o2-cs-steps-toggle" data-action="toggle-member-steps" aria-expanded="${state.memberStepsOpen}">
+              <span class="o2-cs-steps-dot ${allStepsDone ? 'done' : kind === 'working' ? 'working' : 'idle'}" aria-hidden="true">${allStepsDone ? '✓' : ''}</span>
+              <span class="o2-cs-steps-title">工作步骤</span>
+              <em class="o2-cs-steps-count">${escapeHtml(stepsCountText)}</em>
+              ${!state.memberStepsOpen && stepsPreview ? `<span class="o2-cs-steps-prev">${escapeHtml(stepsPreview)}</span>` : ''}
+              <span class="o2-chev" aria-hidden="true"></span>
+            </button>
+            ${
+              state.memberStepsOpen
+                ? `<ol class="o2-md-steps o2-cs-steps-list ${todoList.length > 6 ? 'scrollable' : ''}" data-member-id="${escapeHtml(m.id)}" ${todoList.length > 6 ? 'tabindex="0" aria-label="工作步骤"' : ''}>
+                    ${todoList
+                      .map((t, i) => {
+                        const st =
+                          t.status === 'completed'
+                            ? 'done'
+                            : t.status === 'in_progress'
+                              ? 'active'
+                              : 'pending';
+                        const mark = st === 'done' ? '✓' : st === 'active' ? '▶' : '○';
+                        return `<li class="o2-md-step ${st}"><span class="o2-md-mark" aria-hidden="true">${mark}</span><span class="o2-md-stxt">${i + 1}. ${escapeHtml(t.text)}</span></li>`;
+                      })
+                      .join('')}
+                  </ol>`
+                : ''
+            }
+          </section>`
+        : '';
+
+    // 核心只读会话流（优先使用实时采集的 sessionLog，老数据自动优雅回退）
+    const logEntries: SwarmMemberLogItem[] =
+      m.sessionLog && m.sessionLog.length > 0
+        ? m.sessionLog
+        : buildFallbackSessionLog(m, isCoord, kind, latestTask, pausedActivity);
+
+    const streamItemsHtml = logEntries
+      .map((entry, idx) => {
+        const timeStr = entry.at ? formatTime(entry.at) : '';
+        if (entry.kind === 'task') {
+          const text = (entry.text || '').trim();
+          const isLongTask = text.length > 150 || text.split('\n').length > 3;
+          const expandedTask = state.expandedTaskPrompt || !isLongTask;
+          return `<div class="o2-cs-msg is-task">
+            <div class="o2-cs-task-card">
+              <div class="o2-cs-meta">
+                <span class="o2-cs-tag">本轮任务</span>
+                ${timeStr ? `<span class="o2-cs-time">${escapeHtml(timeStr)}</span>` : ''}
+              </div>
+              <div class="o2-cs-task-body ${expandedTask ? 'open' : 'clamped'}">${formatSessionRichText(text)}</div>
+              ${
+                isLongTask
+                  ? `<button type="button" class="o2-cs-more" data-action="toggle-task-prompt">${expandedTask ? '收起' : '展开全部'}</button>`
+                  : ''
+              }
+            </div>
+          </div>`;
+        }
+
+        if (entry.kind === 'tool') {
+          const actions = entry.actions ?? [];
+          if (!actions.length) return '';
+          const toolKey = `${m.id}:${idx}`;
+          const isToolOpen = state.expandedToolKeys.has(toolKey);
+          const summary = summarizeToolGroup(actions);
+          return `<div class="o2-cs-msg is-tool">
+            <div class="o2-cs-tool ${isToolOpen ? 'open' : ''}">
+              <button type="button" class="o2-cs-tool-pill" data-action="toggle-tool-group" data-tool-key="${escapeHtml(toolKey)}" aria-expanded="${isToolOpen}">
+                <svg class="o2-cs-tool-ico" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 2 8l3.5 4.5M10.5 3.5 14 8l-3.5 4.5"/></svg>
+                <span class="o2-cs-tool-sum">${escapeHtml(summary)}</span>
+                ${actions.length > 1 ? `<span class="o2-cs-tool-cnt">${actions.length}</span>` : ''}
+                <span class="o2-cs-tool-chev" aria-hidden="true"></span>
+              </button>
+              ${
+                isToolOpen
+                  ? `<ul class="o2-cs-tool-list">${actions.map((act) => `<li>${escapeHtml(formatSingleToolAction(act))}</li>`).join('')}</ul>`
+                  : ''
+              }
+            </div>
+          </div>`;
+        }
+
+        if (entry.kind === 'say') {
+          return `<div class="o2-cs-msg is-say">
+            <div class="o2-cs-say-body">${formatSessionRichText(entry.text || '')}</div>
+            ${timeStr ? `<div class="o2-cs-say-foot"><span class="o2-cs-time">${escapeHtml(timeStr)}</span></div>` : ''}
+          </div>`;
+        }
+
+        if (entry.kind === 'result') {
+          const dur = latestTask?.durationMs ? formatDuration(latestTask.durationMs) : '';
+          return `<div class="o2-cs-msg is-result">
+            <div class="o2-cs-result-card">
+              <div class="o2-cs-meta">
+                <span class="o2-cs-tag done">本轮汇报</span>
+                <span class="o2-cs-time">${escapeHtml([dur, timeStr].filter(Boolean).join(' · '))}</span>
+              </div>
+              <div class="o2-cs-say-body">${formatSessionRichText(entry.text || '')}</div>
+            </div>
+          </div>`;
+        }
+
+        const statusText = entry.text || '';
+        const isRetryStatus = /重试|压缩整理/.test(statusText);
+        const isErrorStatus = !isRetryStatus && (kind === 'error' || /失败|异常|错误/.test(statusText));
+        const statusTagLabel = isRetryStatus
+          ? /重试/.test(statusText)
+            ? '接口重试中'
+            : '系统状态'
+          : isErrorStatus
+            ? '执行异常'
+            : '任务状态';
+        return `<div class="o2-cs-msg is-status">
+          <div class="o2-cs-status-card ${isErrorStatus ? 'error' : 'paused'}">
+            <div class="o2-cs-meta">
+              <span class="o2-cs-tag ${isErrorStatus ? 'error' : 'paused'}">${statusTagLabel}</span>
+              ${timeStr ? `<span class="o2-cs-time">${escapeHtml(timeStr)}</span>` : ''}
+            </div>
+            <div class="o2-cs-say-body">${formatSessionRichText(statusText)}</div>
+          </div>
+        </div>`;
+      })
+      .filter(Boolean)
+      .join('');
+
+    const emptyStreamHtml = !streamItemsHtml && kind !== 'working'
+      ? `<div class="o2-cs-empty">
+          ${
+            isCoord
+              ? '总控协调中：负责拆解任务、调度成员与汇总交付。'
+              : '等待分配本轮任务。小狗开始干活后，这里的只读会话流会实时显示它的思考话语与操作胶囊。'
+          }
+        </div>`
+      : '';
+
+    const livePulseHtml =
+      kind === 'working'
+        ? `<div class="o2-cs-live" role="status" aria-live="polite">
+            <span class="o2-cs-live-dot" aria-hidden="true"></span>
+            <span class="o2-cs-live-txt">${shimmerText(liveActivity || (isCoord ? '正在思考与协调调度…' : '正在思考下一步…'))}</span>
+          </div>`
+        : '';
+
+    const pauseResumeHtml = isPaused
+      ? `<div class="o2-cs-resume">
+          ${
+            resumeCommand && state.manualCopyMemberId === m.id
+              ? `<textarea class="resume-command" data-member-id="${escapeHtml(m.id)}" aria-label="续跑命令" rows="3" readonly>${escapeHtml(resumeCommand)}</textarea>`
+              : ''
+          }
+          ${
+            resumeCommand
+              ? `<button type="button" class="o2-mpause" data-action="copy-resume" data-member-id="${escapeHtml(m.id)}" data-command="${escapeHtml(resumeCommand)}">复制续跑命令</button>`
+              : '<span class="o2-cs-resume-hint">缺少可确认的断点信息，无法生成续跑命令。</span>'
+          }
+        </div>`
+      : '';
+
+    // 底部默认折叠的「历史任务 (N)」
+    const historyHtml =
+      memberTasks.length > 0
+        ? `<section class="o2-cs-hist ${state.memberHistoryOpen ? 'open' : ''}">
+            <button type="button" class="o2-cs-hist-toggle" data-action="toggle-member-history" aria-expanded="${state.memberHistoryOpen}">
+              <span>历史任务</span>
+              <em>${memberTasks.length}</em>
+              <span class="o2-chev" aria-hidden="true"></span>
+            </button>
+            ${
+              state.memberHistoryOpen
+                ? `<ul class="o2-md-tasks o2-cs-hist-list">
+                    ${memberTasks
+                      .map((task) => {
+                        const tst = normalizeTaskState(task.state);
+                        const dur = formatDuration(task.durationMs);
+                        return `<li class="o2-md-tli ${tst}">
+                          <button type="button" class="o2-cs-hist-item" data-action="jump-task" data-task-id="${escapeHtml(task.id)}">
+                            <span class="o2-ti ${getTaskIndicatorClass(task.state)}" aria-hidden="true">${tst === 'done' ? '✓' : ''}</span>
+                            <span class="o2-md-ttitle">${escapeHtml(task.title)}</span>
+                            <span class="o2-md-tmeta">${escapeHtml(formatTaskStateLabel(task.state))}${dur ? ` · ${escapeHtml(dur)}` : ''}</span>
+                          </button>
+                        </li>`;
+                      })
+                      .join('')}
+                  </ul>`
+                : ''
+            }
+          </section>`
+        : '';
+
+    return `
+      <div class="o2 o2-cs-page">
+        <header class="o2-cs-head">
+          <button type="button" class="o2-cs-back" data-action="close-member-session" aria-label="返回成员列表" title="返回成员列表 (Esc)">
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+            <span>返回</span>
+          </button>
+          <span class="o2-cs-av dog" style="${dogTileBgStyle(sp)}" aria-hidden="true">
+            ${dogSpriteMarkup(m.id, retired ? 'idle' : normalizeDogState(kind), cleanName, m.model, m.harness)}
+            ${dotCls ? `<i class="o2-mavd ${dotCls}" aria-hidden="true"></i>` : ''}
+          </span>
+          <div class="o2-cs-id">
+            <div class="o2-cs-title-row">
+              <span class="o2-cs-name" title="${escapeHtml(cleanName)}">${escapeHtml(cleanName)}</span>
+              ${statLabel ? `<span class="o2-mstat ${statCls}">${statLabel}</span>` : ''}
+            </div>
+            <div class="o2-cs-sub">
+              ${renderModelBadge(m.model, m.harness)}
+            </div>
+          </div>
+          <div class="o2-cs-acts">
+            ${
+              canInlinePause
+                ? `<button type="button" class="o2-mpause" data-action="pause-member" data-member-id="${escapeHtml(m.id)}" aria-label="暂停${escapeHtml(cleanName)}的任务" title="暂停并终止该成员的后台进程" ${mutationDisabled ? 'disabled' : ''}>暂停</button>`
+                : ''
+            }
+            <button type="button" class="o2-cs-iconbtn" data-action="inspect-member-graph" data-node-id="${escapeHtml(m.id)}" aria-label="在关系图中定位" title="在关系图中定位">
+              <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="8" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="M5.8 7.1 10.2 4.9M5.8 8.9 10.2 11.1"/></svg>
+            </button>
+          </div>
+        </header>
+        ${stepsCardHtml}
+        <section class="o2-cs-stream" aria-label="${escapeHtml(`${cleanName}的工作会话`)}">
+          ${streamItemsHtml}
+          ${emptyStreamHtml}
+          ${livePulseHtml}
+          ${pauseResumeHtml}
+        </section>
+        ${historyHtml}
+      </div>
+    `;
+  }
+
   const retiredWorkers = workers.filter((m) => isRetired(m) && matches(m));
   const liveWorkers = workers.filter((m) => !isRetired(m) && matches(m));
   const pausedWorkers = liveWorkers.filter((m) => getRosterKind(m) === 'paused');
@@ -1191,7 +1582,6 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
     return k === 'error' || k === 'blocked';
   });
   const hasAnyWorkingMember = getWorkingMembers(snapshot).length > 0;
-  const mutationDisabled = state.isMutating || state.demoMode || !snapshot.currentProject?.key;
 
   const renderMemberRow = (m: SwarmMember, retired = false) => {
     const isCoord = m.id === coord?.id;
@@ -1211,8 +1601,6 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
       ? memberTasks.find((task) => normalizeTaskState(task.state) === 'working') || memberTasks[0]
       : memberTasks[0];
     const todoList = m.todos ?? [];
-    const pausedTask = isPaused ? latestTask : undefined;
-    const resumeCommand = pausedTask ? getResumeCommand(pausedTask, m, memberTasks, snapshot.currentProject?.cwd) : '';
 
     const roleSubtitle = m.role && m.role !== cleanName ? m.role : isCoord ? '总控协调' : '协同节点';
     const liveActivity = !retired && kind === 'working' ? (m.activity || '').trim() : '';
@@ -1262,105 +1650,14 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
       metaParts.push(formatTime(m.lastActiveAt));
     }
 
-    const expanded = state.expandedMemberIds.has(m.id);
-
-    let detailDrawerHtml = '';
-    if (expanded) {
-      const stepsBlock =
-        todoList.length > 0
-          ? `<div class="o2-md-sec">
-              <div class="o2-md-hdr">工作步骤${hasTodoSteps ? ` <em>${m.stepIndex}/${m.stepTotal}</em>` : ''}</div>
-              <ol class="o2-md-steps ${todoList.length > 8 ? 'scrollable' : ''}" data-member-id="${escapeHtml(m.id)}" ${todoList.length > 8 ? 'tabindex="0" aria-label="工作步骤"' : ''}>
-                ${todoList
-                  .map((t, i) => {
-                    const st =
-                      t.status === 'completed'
-                        ? 'done'
-                        : t.status === 'in_progress'
-                          ? 'active'
-                          : 'pending';
-                    const mark = st === 'done' ? '✓' : st === 'active' ? '▶' : '○';
-                    return `<li class="o2-md-step ${st}"><span class="o2-md-mark" aria-hidden="true">${mark}</span><span class="o2-md-stxt">${i + 1}. ${escapeHtml(t.text)}</span></li>`;
-                  })
-                  .join('')}
-              </ol>
-            </div>`
-          : '';
-
-      const taskRecord = latestTask ? `${latestTask.title}${latestTask.summary ? `\n${latestTask.summary}` : ''}` : '';
-      const fullActivityText = isCoord
-        ? kind === 'working'
-          ? liveActivity || '正在思考与协调调度...'
-          : '负责任务拆解与跨 Harness 调度'
-        : isPaused ? `${pausedActivity}\n${taskRecord}`.trim() : liveActivity || taskRecord;
-
-      const showActivityBlock =
-        Boolean(fullActivityText) &&
-        (todoList.length === 0 || !todoList.some((t) => t.status === 'in_progress' && t.text === liveActivity));
-
-      const activityBlock = showActivityBlock
-        ? `<div class="o2-md-sec">
-            <div class="o2-md-hdr">${isPaused ? '暂停断点' : kind === 'working' ? '当前工作内容' : '最近工作记录'}</div>
-            <p class="o2-md-text">${escapeHtml(fullActivityText)}</p>
-          </div>`
-        : '';
-
-      const recentTasks = memberTasks.slice(0, 3);
-      const tasksBlock =
-        recentTasks.length > 0
-          ? `<div class="o2-md-sec">
-              <div class="o2-md-hdr">关联任务 <em>${memberTasks.length}</em></div>
-              <ul class="o2-md-tasks">
-                ${recentTasks
-                  .map((task) => {
-                    const tst = normalizeTaskState(task.state);
-                    const dur = formatDuration(task.durationMs);
-                    return `<li class="o2-md-tli ${tst}">
-                      <span class="o2-ti ${getTaskIndicatorClass(task.state)}" aria-hidden="true">${tst === 'done' ? '✓' : ''}</span>
-                      <span class="o2-md-ttitle">${escapeHtml(task.title)}</span>
-                      <span class="o2-md-tmeta">${escapeHtml(formatTaskStateLabel(task.state))}${dur ? ` · ${escapeHtml(dur)}` : ''}</span>
-                    </li>`;
-                  })
-                  .join('')}
-              </ul>
-            </div>`
-          : '';
-
-      const infoTags: string[] = [];
-      if (m.sessionId) infoTags.push(`会话: ${m.sessionId}`);
-      if (m.cwd) infoTags.push(`目录: ${m.cwd}`);
-
-      const metaFoot =
-        infoTags.length > 0
-          ? `<div class="o2-md-meta">${infoTags.map((s) => `<span>${escapeHtml(s)}</span>`).join('')}</div>`
-          : '';
-
-      detailDrawerHtml = `
-        <div class="o2-mdetail">
-          ${stepsBlock}
-          ${activityBlock}
-          ${tasksBlock}
-          ${metaFoot}
-          ${resumeCommand && state.manualCopyMemberId === m.id
-            ? `<textarea class="resume-command" data-member-id="${escapeHtml(m.id)}" aria-label="续跑命令" rows="3" readonly>${escapeHtml(resumeCommand)}</textarea>` : ''}
-          <div class="o2-md-foot">
-            ${resumeCommand
-              ? `<button type="button" class="o2-mpause" data-action="copy-resume" data-member-id="${escapeHtml(m.id)}" data-command="${escapeHtml(resumeCommand)}">复制续跑命令</button>`
-              : isPaused ? '<span class="o2-md-hdr">缺少可确认的任务会话 ID 或工作目录，无法生成续跑命令。</span>' : ''}
-            <button type="button" class="o2-md-link" data-action="inspect-member-graph" data-node-id="${escapeHtml(m.id)}">在关系图中定位 →</button>
-          </div>
-        </div>
-      `;
-    }
-
     const canInlinePause = !isCoord && !retired && kind === 'working';
 
     return `
-      <article class="o2-mrow dogs ${kind} ${retired ? 'retired' : ''} ${isCoord ? 'coord' : ''} ${expanded ? 'is-expanded' : ''}">
+      <article class="o2-mrow dogs ${kind} ${retired ? 'retired' : ''} ${isCoord ? 'coord' : ''}">
         <div class="o2-mrow-main">
-          <button type="button" class="o2-detail-toggle" data-action="toggle-member-detail"
-            data-member-id="${escapeHtml(m.id)}" aria-expanded="${expanded}"
-            aria-label="${escapeHtml(`${expanded ? '收起' : '展开'}${cleanName}的详情${statLabel ? ` · ${statLabel}` : ''}`)}"></button>
+          <button type="button" class="o2-detail-toggle" data-action="open-member-session"
+            data-member-id="${escapeHtml(m.id)}"
+            aria-label="${escapeHtml(`查看${cleanName}的工作会话${statLabel ? ` · ${statLabel}` : ''}`)}"></button>
           <span class="o2-mav dog" style="${dogTileBgStyle(sp)}" aria-hidden="true">
             ${dogSpriteMarkup(m.id, retired ? 'idle' : normalizeDogState(kind), cleanName, m.model, m.harness)}
             ${dotCls ? `<i class="o2-mavd ${dotCls}" aria-hidden="true"></i>` : ''}
@@ -1389,7 +1686,7 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
               ${renderHarnessTag(m.harness)}
             </div>
             ${
-              !expanded && activityLine
+              activityLine
                 ? `<div class="o2-mnow ${kind === 'working' ? 'o2-mact' : ''}" ${todoTooltip ? `title="${escapeHtml(todoTooltip)}"` : ''}>
                     ${kind === 'working' ? shimmerText(activityLine) : escapeHtml(activityLine)}
                   </div>`
@@ -1397,7 +1694,6 @@ function renderRoster(snapshot: SwarmSnapshot, state: UiViewState): string {
             }
           </div>
         </div>
-        ${detailDrawerHtml}
       </article>
     `;
   };

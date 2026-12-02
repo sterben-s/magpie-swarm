@@ -51,6 +51,49 @@ export function createDemoSnapshot(): SwarmSnapshot {
         sessionId: 'sess_01JXY8K9M3N2Q7R5W4',
         cwd: '/workspace/demo-project',
         calls: 3,
+        stepIndex: 2,
+        stepTotal: 3,
+        todos: [
+          { text: '核对 MCP 资源协议与状态快照结构', status: 'completed' },
+          { text: '重构成员推入式只读会话页与工具胶囊折叠', status: 'in_progress' },
+          { text: '构建前端产物并跑通全量单元测试', status: 'pending' },
+        ],
+        activity: '修改 ui/src/views.ts',
+        sessionLog: [
+          {
+            kind: 'task',
+            at: iso(-88_000),
+            text: '实现成员推入式专属只读 Claude 会话页：展示模型中途输出的人话与可折叠工具动作胶囊，移除底部会话编码和目录路径，并修复完工后最后一步未变绿勾的问题。',
+          },
+          {
+            kind: 'say',
+            at: iso(-72_000),
+            text: '我先快速看一遍后端 `claude-worker.mjs` 的 `stream-json` 解析逻辑，确认中途的自然语言文本和工具动作都能稳妥采集进来。',
+          },
+          {
+            kind: 'tool',
+            at: iso(-58_000),
+            actions: [
+              '读取 src/claude-worker.mjs',
+              '读取 src/swarm-store.mjs',
+              '搜索 extractStreamProgressEvent',
+            ],
+          },
+          {
+            kind: 'say',
+            at: iso(-36_000),
+            text: '定位清楚了：目前 `assistant` 消息只拿来抽 `[步骤 X/Y]` 标记，正文直接跳过了。另外完工时 `finishDispatch` 没有把最后一步的 `in_progress` 自动刷成 `completed`。我先把这两处补齐，再去改成员页。',
+          },
+          {
+            kind: 'tool',
+            at: iso(-14_000),
+            actions: [
+              '编辑 src/claude-worker.mjs',
+              '编辑 src/swarm-store.mjs',
+              '编辑 ui/src/views.ts',
+            ],
+          },
+        ],
         lastActiveAt: iso(-4_000),
       },
       {
@@ -61,6 +104,29 @@ export function createDemoSnapshot(): SwarmSnapshot {
         model: 'workbuddy/deepseek-v4-pro',
         status: 'idle',
         calls: 2,
+        stepIndex: 2,
+        stepTotal: 2,
+        todos: [
+          { text: '复核流式脱敏与防注入边界', status: 'completed' },
+          { text: '核验状态持久化大小上限与回退展示', status: 'completed' },
+        ],
+        sessionLog: [
+          {
+            kind: 'task',
+            at: iso(-120_000),
+            text: '从安全脱敏与窄侧栏体验两个角度复核成员只读会话页改造。',
+          },
+          {
+            kind: 'tool',
+            at: iso(-90_000),
+            actions: ['读取 src/server.mjs', '读取 ui/src/styles.css'],
+          },
+          {
+            kind: 'result',
+            at: iso(-45_000),
+            text: '复核通过：**`sessionLog` 已在流式解析和 `reportProgress` 双层脱敏**，前端严格先 `escapeHtml` 再转行内代码/粗体，单成员上限 32 条不会拖慢快照轮询。',
+          },
+        ],
         lastActiveAt: iso(-45_000),
       },
       {

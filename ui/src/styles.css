@@ -969,6 +969,271 @@ code {
 .pane .o2-none { margin: 8px 0; font-size: 13px; color: var(--o2-muted); }
 
 /* ------------------------------------------------------------------ */
+/* 成员推入式专属只读 Claude 会话页 (.o2-cs-*)                          */
+/* ------------------------------------------------------------------ */
+.pane .o2-cs-page {
+  display: flex; flex-direction: column; gap: 12px; padding-top: 2px;
+  animation: fade-in 0.14s ease-out;
+}
+.pane .o2-cs-head {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding-bottom: 10px; border-bottom: 1px solid var(--o2-border);
+}
+.pane .o2-cs-back {
+  all: unset; box-sizing: border-box; flex: none; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 3px;
+  height: 28px; padding: 0 8px 0 5px; border-radius: 7px;
+  font-size: 12px; font-weight: 500; color: var(--o2-muted);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.pane .o2-cs-back svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.pane .o2-cs-back:hover { background: var(--o2-hover); color: var(--o2-fg); }
+.pane .o2-cs-back:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: 2px; }
+
+.pane .o2-cs-av.dog {
+  position: relative; flex: none; width: 36px; height: 36px; border-radius: 9px;
+  display: grid; place-items: center; box-shadow: inset 0 0 0 1px var(--o2-border);
+}
+.pane .o2-cs-av.dog .dogbox { --cell: 1.5px; width: 32px; height: 32px; }
+.pane .o2-cs-av .o2-mavd { width: 8px; height: 8px; right: -2px; bottom: -2px; }
+
+.pane .o2-cs-id { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.pane .o2-cs-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pane .o2-cs-name {
+  font-size: 13.5px; font-weight: 600; color: var(--o2-fg);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pane .o2-mstat.idle { color: var(--o2-faint); }
+.pane .o2-mstat.paused { color: var(--sw-paused); }
+.pane .o2-cs-sub { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.pane .o2-cs-acts { flex: none; display: inline-flex; align-items: center; gap: 5px; }
+.pane .o2-cs-iconbtn {
+  all: unset; box-sizing: border-box; flex: none; cursor: pointer;
+  width: 28px; height: 28px; border-radius: 7px;
+  display: grid; place-items: center; color: var(--o2-muted);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.pane .o2-cs-iconbtn svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.pane .o2-cs-iconbtn:hover { background: var(--o2-hover); color: var(--o2-fg); }
+.pane .o2-cs-iconbtn:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: 2px; }
+
+/* 顶部可折叠工作步骤卡片 */
+.pane .o2-cs-steps {
+  border-radius: 10px; border: 1px solid var(--o2-border);
+  background: color-mix(in srgb, var(--o2-card) 72%, transparent);
+  overflow: hidden;
+}
+.pane .o2-cs-steps-toggle {
+  all: unset; box-sizing: border-box; width: 100%; cursor: pointer;
+  display: flex; align-items: center; gap: 7px; min-width: 0;
+  padding: 8px 10px; font-size: 12px; color: var(--o2-fg);
+  transition: background-color 0.12s ease;
+}
+.pane .o2-cs-steps-toggle:hover { background: var(--o2-hover); }
+.pane .o2-cs-steps-toggle:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: -2px; }
+.pane .o2-cs-steps-dot {
+  flex: none; width: 14px; height: 14px; border-radius: 999px;
+  display: grid; place-items: center; font-size: 10px; font-weight: 700;
+}
+.pane .o2-cs-steps-dot.done {
+  background: color-mix(in srgb, var(--o2-ok) 15%, transparent); color: var(--o2-ok);
+}
+.pane .o2-cs-steps-dot.working {
+  background: color-mix(in srgb, var(--o2-info) 16%, transparent);
+  box-shadow: inset 0 0 0 4px var(--o2-info);
+}
+.pane .o2-cs-steps-dot.idle {
+  background: color-mix(in srgb, var(--o2-muted) 14%, transparent);
+  box-shadow: inset 0 0 0 4px var(--o2-faint);
+}
+.pane .o2-cs-steps-title { flex: none; font-weight: 600; color: var(--o2-fg); }
+.pane .o2-cs-steps-count {
+  flex: none; font-style: normal; font-family: var(--sw-mono); font-size: 11px;
+  color: var(--o2-muted); font-variant-numeric: tabular-nums;
+}
+.pane .o2-cs-steps-prev {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11.5px; color: var(--o2-muted);
+}
+.pane .o2-cs-steps .o2-chev {
+  margin-left: auto; flex: none; width: 6px; height: 6px;
+  border-right: 1.5px solid var(--o2-faint); border-bottom: 1.5px solid var(--o2-faint);
+  transform: rotate(-45deg); transition: transform 0.14s ease;
+}
+.pane .o2-cs-steps.open .o2-chev { transform: rotate(45deg); margin-top: -2px; }
+.pane .o2-cs-steps-list {
+  padding: 2px 8px 9px; border-top: 1px solid color-mix(in srgb, var(--o2-border) 70%, transparent);
+}
+
+/* 核心只读 Claude 会话流 */
+.pane .o2-cs-stream {
+  display: flex; flex-direction: column; gap: 11px; min-width: 0;
+}
+.pane .o2-cs-msg { min-width: 0; }
+.pane .o2-cs-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 5px;
+}
+.pane .o2-cs-tag {
+  font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+  color: var(--o2-muted);
+}
+.pane .o2-cs-tag.done { color: var(--o2-ok); }
+.pane .o2-cs-tag.paused { color: var(--sw-paused); }
+.pane .o2-cs-tag.error { color: var(--o2-bad); }
+.pane .o2-cs-time {
+  font-family: var(--sw-mono); font-size: 10.5px; color: var(--o2-faint);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+
+/* 本轮任务开场卡片 */
+.pane .o2-cs-task-card {
+  padding: 9px 11px; border-radius: 10px;
+  background: var(--sw-fill);
+  border: 1px solid color-mix(in srgb, var(--o2-border) 85%, transparent);
+}
+.pane .o2-cs-task-body {
+  font-size: 12.5px; line-height: 1.55; color: var(--o2-fg2); overflow-wrap: anywhere;
+}
+.pane .o2-cs-task-body p { margin: 0 0 5px; }
+.pane .o2-cs-task-body p:last-child { margin-bottom: 0; }
+.pane .o2-cs-task-body.clamped {
+  max-height: 4.7em; overflow: clip;
+  -webkit-mask-image: linear-gradient(to bottom, #000 68%, transparent);
+  mask-image: linear-gradient(to bottom, #000 68%, transparent);
+}
+.pane .o2-cs-more {
+  all: unset; cursor: pointer; display: inline-block; margin-top: 5px;
+  font-size: 11.5px; font-weight: 500; color: var(--o2-info);
+}
+.pane .o2-cs-more:hover { text-decoration: underline; }
+.pane .o2-cs-more:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: 2px; border-radius: 4px; }
+
+/* 模型中途说的话（自然段落，无厚重边框） */
+.pane .o2-cs-msg.is-say { padding: 1px 2px; }
+.pane .o2-cs-say-body {
+  font-size: 13px; line-height: 1.62; color: var(--o2-fg); overflow-wrap: anywhere;
+}
+.pane .o2-cs-say-body p { margin: 0 0 7px; }
+.pane .o2-cs-say-body p:last-child { margin-bottom: 0; }
+.pane .o2-cs-say-body strong { font-weight: 600; color: var(--o2-fg); }
+.pane .o2-cs-code {
+  font-family: var(--sw-mono); font-size: 11.5px; padding: 1px 4px; border-radius: 4px;
+  background: var(--sw-fill); color: var(--o2-fg);
+}
+.pane .o2-cs-say-foot { display: flex; justify-content: flex-end; margin-top: 3px; }
+
+/* 工具动作折叠胶囊 */
+.pane .o2-cs-tool { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.pane .o2-cs-tool-pill {
+  all: unset; box-sizing: border-box; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: 100%; min-width: 0; align-self: flex-start;
+  height: 26px; padding: 0 9px; border-radius: 999px;
+  background: color-mix(in srgb, var(--sw-fill) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--o2-border) 85%, transparent);
+  color: var(--o2-muted); font-size: 11.5px;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.pane .o2-cs-tool-pill:hover { background: var(--o2-hover); color: var(--o2-fg); }
+.pane .o2-cs-tool-pill:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: 2px; }
+.pane .o2-cs-tool-ico {
+  flex: none; fill: none; stroke: currentColor; stroke-width: 1.6;
+  stroke-linecap: round; stroke-linejoin: round; opacity: 0.78;
+}
+.pane .o2-cs-tool-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane .o2-cs-tool-cnt {
+  flex: none; font-family: var(--sw-mono); font-size: 10.5px; line-height: 16px;
+  padding: 0 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--o2-fg) 8%, transparent); color: var(--o2-muted);
+}
+.pane .o2-cs-tool-chev {
+  flex: none; width: 5px; height: 5px; margin-left: 1px;
+  border-right: 1.4px solid currentColor; border-bottom: 1.4px solid currentColor;
+  transform: rotate(-45deg); transition: transform 0.14s ease; opacity: 0.65;
+}
+.pane .o2-cs-tool.open .o2-cs-tool-chev { transform: rotate(45deg); margin-top: -2px; }
+.pane .o2-cs-tool-list {
+  list-style: none; margin: 0 0 0 11px; padding: 4px 0 4px 10px;
+  border-left: 1.5px solid var(--o2-border);
+  display: flex; flex-direction: column; gap: 3px;
+  font-family: var(--sw-mono); font-size: 11px; line-height: 1.45; color: var(--o2-muted);
+}
+.pane .o2-cs-tool-list li { overflow-wrap: anywhere; }
+
+/* 本轮汇报与状态卡片 */
+.pane .o2-cs-result-card {
+  padding: 10px 12px; border-radius: 10px;
+  background: color-mix(in srgb, var(--o2-ok) 6%, var(--o2-card));
+  border: 1px solid color-mix(in srgb, var(--o2-ok) 24%, var(--o2-border));
+}
+.pane .o2-cs-status-card {
+  padding: 9px 11px; border-radius: 10px;
+  background: var(--sw-paused-bg);
+  border: 1px solid color-mix(in srgb, var(--sw-paused) 30%, var(--o2-border));
+}
+.pane .o2-cs-status-card.error {
+  background: color-mix(in srgb, var(--o2-bad) 7%, var(--o2-card));
+  border-color: color-mix(in srgb, var(--o2-bad) 28%, var(--o2-border));
+}
+
+/* 工作中底部呼吸流光行 */
+.pane .o2-cs-live {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; border-radius: 9px;
+  background: color-mix(in srgb, var(--o2-info) 7%, transparent);
+  font-size: 12.5px; color: var(--o2-fg2); min-width: 0;
+}
+.pane .o2-cs-live-dot {
+  flex: none; width: 7px; height: 7px; border-radius: 999px;
+  background: var(--o2-info);
+  animation: o2-cs-pulse 1.5s ease-in-out infinite;
+}
+.pane .o2-cs-live-txt { min-width: 0; overflow-wrap: anywhere; }
+@keyframes o2-cs-pulse {
+  0%, 100% { opacity: 0.38; transform: scale(0.88); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+
+.pane .o2-cs-empty {
+  padding: 20px 12px; text-align: center;
+  font-size: 12.5px; line-height: 1.55; color: var(--o2-muted);
+  border-radius: 10px; background: color-mix(in srgb, var(--sw-fill) 50%, transparent);
+}
+.pane .o2-cs-resume { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.pane .o2-cs-resume-hint { font-size: 11.5px; color: var(--o2-muted); }
+
+/* 底部默认折叠的历史任务栏 */
+.pane .o2-cs-hist {
+  margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--o2-border);
+}
+.pane .o2-cs-hist-toggle {
+  all: unset; box-sizing: border-box; width: 100%; cursor: pointer;
+  display: flex; align-items: center; gap: 6px; padding: 4px 2px;
+  font-size: 12px; font-weight: 600; color: var(--o2-muted);
+}
+.pane .o2-cs-hist-toggle:hover { color: var(--o2-fg); }
+.pane .o2-cs-hist-toggle:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: 2px; border-radius: 6px; }
+.pane .o2-cs-hist-toggle em {
+  font-style: normal; font-weight: 500; color: var(--o2-faint); font-variant-numeric: tabular-nums;
+}
+.pane .o2-cs-hist-toggle .o2-chev {
+  margin-left: auto; width: 6px; height: 6px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform 0.14s ease; opacity: 0.7;
+}
+.pane .o2-cs-hist.open .o2-cs-hist-toggle .o2-chev { transform: rotate(45deg); margin-top: -2px; }
+.pane .o2-cs-hist-list { margin-top: 6px; gap: 3px; }
+.pane .o2-cs-hist-item {
+  all: unset; box-sizing: border-box; width: 100%; cursor: pointer;
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  padding: 5px 6px; border-radius: 7px; color: var(--o2-fg2);
+  transition: background-color 0.12s ease;
+}
+.pane .o2-cs-hist-item:hover { background: var(--o2-hover); color: var(--o2-fg); }
+.pane .o2-cs-hist-item:focus-visible { outline: 2px solid var(--sw-ring); outline-offset: -1px; }
+
+/* ------------------------------------------------------------------ */
 /* 关系图视图：原生 4 行回放栏 + 缩放控制 + 小狗乐园 + 提及视图          */
 /* ------------------------------------------------------------------ */
 .player { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }

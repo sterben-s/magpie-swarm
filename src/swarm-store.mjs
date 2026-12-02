@@ -890,6 +890,10 @@ export function createSwarmStore(options = {}) {
       // 置顶任务卡
       const cleanTitle = truncateText(title || toolName, 80);
       const preview = truncateText(promptPreview || '', 180);
+      const taskOpeningText = truncateDetailText(promptPreview || title || toolName, 600);
+      member.sessionLog = taskOpeningText
+        ? [{ kind: 'task', at: nowIso, text: taskOpeningText }]
+        : [];
       state.tasks.unshift({
         id: taskId,
         title: cleanTitle,
@@ -968,7 +972,7 @@ export function createSwarmStore(options = {}) {
    */
   async function updateDispatchProgress(
     dispatchCtx,
-    { stepIndex, stepTotal, todos, activity, sessionId, cwd } = {}
+    { stepIndex, stepTotal, todos, activity, sessionId, cwd, streamLog } = {}
   ) {
     if (!dispatchCtx || !dispatchCtx.taskId) {
       return;
@@ -1012,6 +1016,38 @@ export function createSwarmStore(options = {}) {
             text: truncateText(String(item?.text || ''), 80),
             status: String(item?.status || 'pending'),
           }));
+        }
+        if (Array.isArray(streamLog) && streamLog.length > 0) {
+          const opening =
+            Array.isArray(member.sessionLog) && member.sessionLog[0]?.kind === 'task'
+              ? [member.sessionLog[0]]
+              : [];
+          const normalized = [];
+          for (const raw of streamLog.slice(-30)) {
+            if (!raw || typeof raw !== 'object') continue;
+            const kind = raw.kind === 'tool' ? 'tool' : raw.kind === 'say' ? 'say' : '';
+            if (!kind) continue;
+            const at = typeof raw.at === 'string' && raw.at.trim() ? raw.at.trim() : nowIso;
+            if (kind === 'tool') {
+              const actions = Array.isArray(raw.actions)
+                ? raw.actions
+                    .map((a) => truncateText(String(a || ''), 100))
+                    .filter(Boolean)
+                    .slice(0, 16)
+                : [];
+              if (actions.length > 0) {
+                normalized.push({ kind: 'tool', at, actions });
+              }
+            } else {
+              const text = truncateDetailText(String(raw.text || ''), 900);
+              if (text) {
+                normalized.push({ kind: 'say', at, text });
+              }
+            }
+          }
+          if (normalized.length > 0) {
+            member.sessionLog = [...opening, ...normalized].slice(-32);
+          }
         }
         if (cleanAct) member.activity = cleanAct;
         if (sessionId && typeof sessionId === 'string' && sessionId.trim()) {
@@ -1154,6 +1190,7 @@ export function createSwarmStore(options = {}) {
       task.summary = cleanSummary;
 
       const member = state.members.find((m) => m.id === dispatchCtx.memberId);
+      const fullReportDetail = truncateDetailText(detail || summary || cleanSummary, 6000);
       if (member) {
         // 若该成员下仍有其他进行中任务，保持 working；否则恢复为 idle/error 并清空实时活动行
         const hasOtherWorking = state.tasks.some(
@@ -1163,6 +1200,46 @@ export function createSwarmStore(options = {}) {
         member.archived = false;
         if (!hasOtherWorking) {
           delete member.activity;
+          // 正常完工时将残留进行中/待执行步骤统一收敛为已完成，避免完工后还停在蓝色进行中箭头
+          if (ok && !paused && Array.isArray(member.todos) && member.todos.length > 0) {
+            member.todos = member.todos.map((item) =>
+              item.status === 'deleted' ? item : { ...item, status: 'completed' }
+            );
+            const activeCount = member.todos.filter((item) => item.status !== 'deleted').length;
+            if (activeCount > 0) {
+              member.stepTotal = activeCount;
+              member.stepIndex = activeCount;
+            }
+          }
+        }
+        // 将本轮最终结果/暂停状态写入成员只读会话流末尾（避免与最后一条 say 重复）
+        if (!Array.isArray(member.sessionLog)) {
+          member.sessionLog = [];
+        }
+        const finalLogText = truncateDetailText(
+          paused || !ok ? cleanSummary : fullReportDetail || cleanSummary,
+          1600
+        );
+        if (finalLogText) {
+          const finalEntry = {
+            kind: paused || !ok ? 'status' : 'result',
+            at: nowIso,
+            text: finalLogText,
+          };
+          const prev = member.sessionLog[member.sessionLog.length - 1];
+          if (
+            prev &&
+            prev.kind === 'say' &&
+            prev.text &&
+            (finalLogText.startsWith(prev.text.slice(0, 60)) || prev.text.startsWith(finalLogText.slice(0, 60)))
+          ) {
+            member.sessionLog[member.sessionLog.length - 1] = finalEntry;
+          } else {
+            member.sessionLog.push(finalEntry);
+          }
+          if (member.sessionLog.length > 32) {
+            member.sessionLog = member.sessionLog.slice(-32);
+          }
         }
         member.lastActiveAt = nowIso;
         if (sessionId) member.sessionId = sessionId;
@@ -1206,7 +1283,6 @@ export function createSwarmStore(options = {}) {
         at: nowIso,
       });
 
-      const fullReportDetail = truncateDetailText(detail || summary || cleanSummary, 6000);
       pushFeed(state, {
         at: nowIso,
         from: dispatchCtx.memberId,

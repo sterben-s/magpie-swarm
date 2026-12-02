@@ -130,7 +130,21 @@ export function buildClaudeChildEnv(baseEnv = process.env) {
     if (magpieApiKey || isLocal) env.ANTHROPIC_AUTH_TOKEN = magpieApiKey || DEFAULT_LOCAL_AUTH_TOKEN;
   }
   delete env.MAGPIE_API_KEY;
-  return { env, secrets };
+
+  // 生成用于 `--settings` 的 JSON，确保优先级高于 ~/.claude/settings.json 的 env（防止被其他全局网关劫持）
+  const settingsEnv = {
+    ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL,
+  };
+  if (env.ANTHROPIC_AUTH_TOKEN) {
+    settingsEnv.ANTHROPIC_AUTH_TOKEN = env.ANTHROPIC_AUTH_TOKEN;
+    settingsEnv.ANTHROPIC_API_KEY = '';
+  } else if (env.ANTHROPIC_API_KEY) {
+    settingsEnv.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY;
+    settingsEnv.ANTHROPIC_AUTH_TOKEN = '';
+  }
+  const settingsOverrideJson = JSON.stringify({ env: settingsEnv });
+
+  return { env, secrets, settingsOverrideJson };
 }
 
 /**
@@ -169,10 +183,66 @@ export function resolveEffectivePermissionMode(permissionMode, allowedTools, env
 }
 
 /**
+ * 解析传递给 Claude CLI `--autocompact` 的自动压缩窗口阈值。
+ * 说明：
+ * - 通过 Magpie 传入原始第三方模型名（如 `codex/gpt-6.2-sol`、`workbuddy/glm-5.4`）时，
+ *   无法命中 `~/.claude/settings.json` 里 `mythos-magpie-*` 别名对应的 `autoCompactWindow`，
+ *   会导致会话涨到 350K~440K tokens 仍不触发自动压缩。
+ * - 支持通过环境变量 `CLAUDE_AUTOCOMPACT_WINDOW` 显式覆盖（如 `272000`、`272k`、`auto`，或 `off` 关闭注入）。
+ * @param {string} [model]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string | undefined}
+ */
+export function resolveAutoCompactWindow(model, env = process.env) {
+  const rawOverride =
+    typeof env?.CLAUDE_AUTOCOMPACT_WINDOW === 'string'
+      ? env.CLAUDE_AUTOCOMPACT_WINDOW.trim()
+      : '';
+  if (rawOverride) {
+    const lower = rawOverride.toLowerCase();
+    if (lower === 'off' || lower === 'none' || lower === 'false' || lower === '0') {
+      return undefined;
+    }
+    if (lower === 'auto') {
+      return 'auto';
+    }
+    const match = lower.match(/^(\d+(?:\.\d+)?)\s*(k|m)?$/);
+    if (match) {
+      const base = Number(match[1]);
+      const unit = match[2];
+      const tokens = Math.round(unit === 'm' ? base * 1_000_000 : unit === 'k' ? base * 1_000 : base);
+      if (Number.isFinite(tokens) && tokens >= 100_000) {
+        return String(tokens);
+      }
+    }
+  }
+
+  const trimmedModel = typeof model === 'string' ? model.trim() : '';
+  if (!trimmedModel) {
+    return undefined;
+  }
+  // 原生 Claude 模型与已在 settings.json 配置好的 mythos-magpie-* 别名，沿用 Claude CLI 自身配置
+  if (/^(?:claude-|mythos-magpie-)/i.test(trimmedModel)) {
+    return undefined;
+  }
+  if (/^codex\//i.test(trimmedModel) || /\bgpt-6\./i.test(trimmedModel)) {
+    return '272000';
+  }
+  if (/^(?:workbuddy|trae-cn)\/(?:glm|deepseek)/i.test(trimmedModel) || /\b(?:glm-5|deepseek-v4)/i.test(trimmedModel)) {
+    return '380000';
+  }
+  if (trimmedModel.includes('/')) {
+    return '200000';
+  }
+  return undefined;
+}
+
+/**
  * 组装 Claude CLI 命令行参数。
  * 说明：
  * - 使用 `-p --output-format stream-json --verbose` 流式输出每步工具进度，并通过 stdin 传递 prompt 并立即关闭 stdin，避免与 `--allowedTools` 可变参数冲突或 Windows 命令行转义/长度限制。
  * - 若未显式传 permissionMode 或传 'default'，按 CLAUDE_DEFAULT_PERMISSION_MODE 或非空 allowedTools 自动兜底 dontAsk，否则不传递 `--permission-mode`。
+ * - 对第三方网关路由模型自动补齐 `--autocompact`，防止上下文失控膨胀不触发压缩。
  */
 export function buildClaudeCliArgs({
   sessionId,
@@ -181,15 +251,23 @@ export function buildClaudeCliArgs({
   allowedTools,
   permissionMode,
   appendSystemPrompt,
+  settingsOverrideJson,
   env,
 }) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
 
+  if (settingsOverrideJson && String(settingsOverrideJson).trim()) {
+    args.push('--settings', String(settingsOverrideJson).trim());
+  }
   if (sessionId) {
     args.push('--resume', sessionId);
   }
   if (model && model.trim()) {
     args.push('--model', model.trim());
+  }
+  const autoCompact = resolveAutoCompactWindow(model, env);
+  if (autoCompact) {
+    args.push('--autocompact', autoCompact);
   }
   const normalizedEffort = normalizeEffort(effort);
   if (normalizedEffort) {
@@ -484,6 +562,50 @@ function extractStepMarkerFromText(rawText, secrets = []) {
 }
 
 /**
+ * 从 assistant 文本块中提取“模型中途对人说的话”（剥离 [步骤计划] 与 [步骤 X/Y] 控制行，保留自然段落与换行）。
+ */
+export function extractAssistantSayText(rawText, secrets = []) {
+  const safe = sanitizeSecrets(String(rawText || ''), secrets).trim();
+  if (!safe || /^no response requested\.?$/i.test(safe)) {
+    return '';
+  }
+  const lines = safe.split(/\r?\n/);
+  const kept = [];
+  const planHeaderRe = /^\s*(?:[-*]\s*)?(?:\[|【)\s*(?:步骤计划|执行计划|任务计划)\s*(?:\]|】)/;
+  const stepMarkerRe =
+    /^\s*(?:[-*]\s*)?(?:\[|【)\s*(?:步骤|第)?\s*\d{1,2}\s*(?:步)?\s*[/／]\s*(?:共\s*)?\d{1,2}\s*(?:步)?\s*(?:\]|】)/;
+  let skippingMultiPlan = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (planHeaderRe.test(trimmed)) {
+      skippingMultiPlan = true;
+      continue;
+    }
+    if (skippingMultiPlan) {
+      if (!trimmed) {
+        skippingMultiPlan = false;
+        continue;
+      }
+      if (/^(?:[-*]\s*)?\d{1,2}\s*[.、)）:：]\s*/.test(trimmed)) {
+        continue;
+      }
+      skippingMultiPlan = false;
+    }
+    if (stepMarkerRe.test(trimmed)) {
+      continue;
+    }
+    kept.push(rawLine);
+  }
+
+  const cleaned = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!cleaned || /^no response requested\.?$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned.length > 900 ? `${cleaned.slice(0, 899)}…` : cleaned;
+}
+
+/**
  * 从 assistant 普通阶段说明文本中提取可读的首句摘要（过滤 No response requested 等空壳占位）。
  */
 function extractAssistantStageSummary(rawText, secrets = []) {
@@ -586,6 +708,61 @@ export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
     };
   }
 
+  if (obj.type === 'system' && obj.subtype === 'api_error') {
+    const errObj = obj.error && typeof obj.error === 'object' ? obj.error : {};
+    const rawMsg = sanitizeSecrets(
+      String(errObj.message || errObj.error?.message || obj.message || ''),
+      secrets
+    );
+    const statusCode =
+      typeof errObj.status === 'number' && errObj.status >= 400
+        ? errObj.status
+        : (() => {
+            const m = rawMsg.match(/\b(429|500|502|503|504|529)\b/);
+            return m ? Number(m[1]) : null;
+          })();
+    const attempt = typeof obj.retryAttempt === 'number' && obj.retryAttempt > 0 ? obj.retryAttempt : null;
+    const maxRetries = typeof obj.maxRetries === 'number' && obj.maxRetries > 0 ? obj.maxRetries : null;
+    const waitSec =
+      typeof obj.retryInMs === 'number' && obj.retryInMs >= 500
+        ? Math.max(1, Math.round(obj.retryInMs / 1000))
+        : null;
+    const hint = /temporarily unavailable/i.test(rawMsg)
+      ? '（模型暂时不可用）'
+      : /overloaded/i.test(rawMsg)
+        ? '（上游负载过高）'
+        : /rate limit|too many requests/i.test(rawMsg)
+          ? '（触发限流）'
+          : '';
+    const codePart = statusCode ? `上游接口 ${statusCode} 异常` : '上游接口异常';
+    const retryPart =
+      attempt && maxRetries
+        ? `，正在第 ${attempt}/${maxRetries} 次重试`
+        : attempt
+          ? `，正在第 ${attempt} 次重试`
+          : '，正在等待重试';
+    const waitPart = waitSec ? `（约 ${waitSec} 秒后）` : '';
+    const notice = `${codePart}${hint}${retryPart}${waitPart}…`;
+    return {
+      sessionId,
+      todoOps: [],
+      activity: notice,
+      statusNotice: notice,
+      isGeneric: false,
+    };
+  }
+
+  if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
+    const notice = '会话上下文较长，正在自动压缩整理…';
+    return {
+      sessionId,
+      todoOps: [],
+      activity: notice,
+      statusNotice: notice,
+      isGeneric: false,
+    };
+  }
+
   if (obj.type === 'assistant' && obj.message && Array.isArray(obj.message.content)) {
     const blocks = obj.message.content;
     const toolUses = blocks.filter((b) => b && b.type === 'tool_use');
@@ -651,10 +828,12 @@ export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
       (b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()
     );
     let assistantTextSnippet = '';
+    let assistantSay = '';
     if (textBlocks.length > 0) {
       const joinedRaw = sanitizeSecrets(textBlocks.map((b) => b.text).join('\n'), secrets).trim();
       if (joinedRaw && !/^no response requested\.?$/i.test(joinedRaw)) {
         assistantTextSnippet = truncateText(joinedRaw.replace(/\s+/g, ' '), 240);
+        assistantSay = extractAssistantSayText(joinedRaw, secrets);
       }
     }
 
@@ -664,6 +843,7 @@ export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
         todoOps,
         toolActions,
         assistantTextSnippet: assistantTextSnippet || undefined,
+        assistantSay: assistantSay || undefined,
         activity: '',
         isGeneric: false,
       };
@@ -695,6 +875,7 @@ export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
           todoOps: textTodoOps,
           toolActions,
           assistantTextSnippet: assistantTextSnippet || undefined,
+          assistantSay: assistantSay || undefined,
           activity: marker ? marker.label : planLabels[0] || '',
           isGeneric: false,
         };
@@ -706,6 +887,7 @@ export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
           todoOps: [],
           toolActions,
           assistantTextSnippet: assistantTextSnippet || undefined,
+          assistantSay: assistantSay || undefined,
           activity: CJK_RE.test(stageSummary) ? stageSummary : localizeThinkingHeading(stageSummary),
           isGeneric: false,
           isNativeChinese: CJK_RE.test(stageSummary),
@@ -1159,6 +1341,8 @@ function executeClaudeProcess({
     const recentTools = [];
     const touchedFiles = [];
     let lastAssistantText = '';
+    /** 轻量只读会话流（保留模型中途人话与折叠工具组，上限 30 条，供前端专属只读会话页围观） */
+    const streamLog = [];
     let hasSpecificActivity = false;
     let lastPayloadKey = '';
     let lastReportAt = 0;
@@ -1194,7 +1378,37 @@ function executeClaudeProcess({
       }
 
       let checkpointChanged = false;
+      let streamLogChanged = false;
+      const nowIso = new Date().toISOString();
+
+      if (evt.statusNotice) {
+        const lastEntry = streamLog[streamLog.length - 1];
+        if (lastEntry && lastEntry.kind === 'status') {
+          if (lastEntry.text !== evt.statusNotice) {
+            lastEntry.text = evt.statusNotice;
+            lastEntry.at = nowIso;
+            streamLogChanged = true;
+          }
+        } else {
+          streamLog.push({ kind: 'status', at: nowIso, text: evt.statusNotice });
+          if (streamLog.length > 30) streamLog.shift();
+          streamLogChanged = true;
+        }
+        latestActivity = evt.statusNotice;
+        checkpointChanged = true;
+      }
+
+      if (evt.assistantSay) {
+        const lastEntry = streamLog[streamLog.length - 1];
+        if (!lastEntry || lastEntry.kind !== 'say' || lastEntry.text !== evt.assistantSay) {
+          streamLog.push({ kind: 'say', at: nowIso, text: evt.assistantSay });
+          if (streamLog.length > 30) streamLog.shift();
+          streamLogChanged = true;
+        }
+      }
+
       if (Array.isArray(evt.toolActions) && evt.toolActions.length > 0) {
+        const newSummaries = [];
         for (const action of evt.toolActions) {
           if (action.summary && recentTools[recentTools.length - 1] !== action.summary) {
             recentTools.push(action.summary);
@@ -1203,12 +1417,32 @@ function executeClaudeProcess({
             }
             checkpointChanged = true;
           }
+          if (action.summary) {
+            newSummaries.push(action.summary);
+          }
           if (action.filePath && !touchedFiles.includes(action.filePath)) {
             touchedFiles.push(action.filePath);
             if (touchedFiles.length > 10) {
               touchedFiles.shift();
             }
             checkpointChanged = true;
+          }
+        }
+        if (newSummaries.length > 0) {
+          const lastEntry = streamLog[streamLog.length - 1];
+          if (lastEntry && lastEntry.kind === 'tool' && Array.isArray(lastEntry.actions)) {
+            for (const s of newSummaries) {
+              if (lastEntry.actions[lastEntry.actions.length - 1] !== s) {
+                lastEntry.actions.push(s);
+                if (lastEntry.actions.length > 16) lastEntry.actions.shift();
+                streamLogChanged = true;
+              }
+            }
+            lastEntry.at = nowIso;
+          } else {
+            streamLog.push({ kind: 'tool', at: nowIso, actions: newSummaries.slice(0, 16) });
+            if (streamLog.length > 30) streamLog.shift();
+            streamLogChanged = true;
           }
         }
       }
@@ -1224,7 +1458,21 @@ function executeClaudeProcess({
       const todoProgress = todoTracker.getProgress();
 
       let payload;
-      if (todoProgress) {
+      if (evt.statusNotice) {
+        // 上游接口重试 / 上下文压缩等系统阻塞态，优先显露让用户及时看到，避免长时间假装"正在分析任务..."
+        latestActivity = evt.statusNotice;
+        payload = {
+          ...(todoProgress
+            ? {
+                stepIndex: todoProgress.stepIndex,
+                stepTotal: todoProgress.stepTotal,
+                todos: todoProgress.todos,
+              }
+            : {}),
+          activity: evt.statusNotice,
+          sessionId: discoveredSessionId,
+        };
+      } else if (todoProgress) {
         // 最高优先级：宏观步骤清单（TodoWrite 或 [步骤 X/Y]），绝不被普通 thinking/工具噪音冲刷
         hasSpecificActivity = true;
         if (todoProgress.activity) latestActivity = todoProgress.activity;
@@ -1243,7 +1491,12 @@ function executeClaudeProcess({
           activity: evt.activity,
           sessionId: discoveredSessionId,
         };
-      } else if ((!hasSpecificActivity && evt.activity) || sessionChanged || checkpointChanged) {
+      } else if (
+        (!hasSpecificActivity && evt.activity) ||
+        sessionChanged ||
+        checkpointChanged ||
+        streamLogChanged
+      ) {
         if (!hasSpecificActivity && evt.activity) {
           latestActivity = evt.activity;
         }
@@ -1260,14 +1513,25 @@ function executeClaudeProcess({
       }
 
       const cp = getCheckpointSnapshot();
-      const enrichedPayload = cp
-        ? {
-            ...payload,
-            recentTools: cp.recentTools,
-            touchedFiles: cp.touchedFiles,
-            lastAssistantText: cp.lastAssistantText,
-          }
-        : payload;
+      const clonedStreamLog =
+        streamLog.length > 0
+          ? streamLog.map((it) =>
+              it.kind === 'tool'
+                ? { kind: 'tool', at: it.at, actions: [...it.actions] }
+                : { kind: it.kind, at: it.at, text: it.text }
+            )
+          : undefined;
+      const enrichedPayload = {
+        ...payload,
+        ...(cp
+          ? {
+              recentTools: cp.recentTools,
+              touchedFiles: cp.touchedFiles,
+              lastAssistantText: cp.lastAssistantText,
+            }
+          : {}),
+        ...(clonedStreamLog ? { streamLog: clonedStreamLog } : {}),
+      };
 
       const payloadKey = JSON.stringify(enrichedPayload);
       if (payloadKey === lastPayloadKey) {
@@ -1276,6 +1540,7 @@ function executeClaudeProcess({
       const now = Date.now();
       if (
         todoChanged ||
+        streamLogChanged ||
         !evt.isGeneric ||
         sessionChanged ||
         checkpointChanged ||
@@ -1723,7 +1988,7 @@ export function createClaudeWorker(options = {}) {
     const baseEnv = getEnv();
     const claudeBin = resolveClaudeBin(baseEnv);
 
-    const { env, secrets } = buildClaudeChildEnv(baseEnv);
+    const { env, secrets, settingsOverrideJson } = buildClaudeChildEnv(baseEnv);
     const effectiveAppendPrompt =
       appendSystemPrompt && appendSystemPrompt.trim()
         ? `${appendSystemPrompt.trim()}\n\n${DEFAULT_TODO_GUIDANCE}`
@@ -1735,6 +2000,7 @@ export function createClaudeWorker(options = {}) {
       allowedTools,
       permissionMode,
       appendSystemPrompt: effectiveAppendPrompt,
+      settingsOverrideJson,
       env: baseEnv,
     });
 

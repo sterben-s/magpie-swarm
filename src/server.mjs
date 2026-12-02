@@ -776,6 +776,30 @@ export function createMcpHandler(options = {}) {
     detail: redact(result.detail),
     model: result.model === undefined ? undefined : redact(result.model),
   });
+  const safeProgress = (progress) => {
+    if (!progress || typeof progress !== 'object') return progress;
+    const safe = { ...progress };
+    if (typeof safe.activity === 'string') safe.activity = redact(safe.activity);
+    if (Array.isArray(safe.todos)) {
+      safe.todos = safe.todos.map((item) =>
+        item && typeof item === 'object'
+          ? { ...item, text: typeof item.text === 'string' ? redact(item.text) : item.text }
+          : item
+      );
+    }
+    if (Array.isArray(safe.streamLog)) {
+      safe.streamLog = safe.streamLog.map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const copy = { ...item };
+        if (typeof copy.text === 'string') copy.text = redact(copy.text);
+        if (Array.isArray(copy.actions)) {
+          copy.actions = copy.actions.map((act) => (typeof act === 'string' ? redact(act) : act));
+        }
+        return copy;
+      });
+    }
+    return safe;
+  };
   const logError =
     options.logError ||
     ((message) => {
@@ -844,10 +868,10 @@ export function createMcpHandler(options = {}) {
     const dispatchCtx = await swarmStore.startDispatch(safeDispatch(dispatchParams));
     const reportProgress = (progress) => {
       if (typeof swarmStore.updateDispatchProgress === 'function') {
-        return swarmStore.updateDispatchProgress(dispatchCtx, {
+        return swarmStore.updateDispatchProgress(dispatchCtx, safeProgress({
           ...progress,
           cwd: progress?.cwd || dispatchParams.cwd,
-        });
+        }));
       }
       return undefined;
     };
@@ -890,10 +914,10 @@ export function createMcpHandler(options = {}) {
 
     const reportProgress = (progress) => {
       if (typeof swarmStore.updateDispatchProgress === 'function') {
-        return swarmStore.updateDispatchProgress(dispatchCtx, {
+        return swarmStore.updateDispatchProgress(dispatchCtx, safeProgress({
           ...progress,
           cwd: progress?.cwd || dispatchParams.cwd,
-        });
+        }));
       }
       return undefined;
     };
