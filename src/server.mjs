@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readTextFilesForContext } from './file-context.mjs';
+import { isPidAlive } from './file-transaction.mjs';
 import { VALID_EFFORT_LEVELS, createMagpieClientFromEnv, normalizeEffort, readAuthEnvEntries } from './magpie-client.mjs';
 import {
   DEFAULT_WAIT_MS,
@@ -1550,9 +1551,42 @@ export function createMcpHandler(options = {}) {
           }
           let rawSnapshot = await swarmStore.getSnapshot({ projectKey });
           if (!hasWorkerId && candidates.some((task) => task.state === 'working')) {
+            // 仅把确认本进程/宿主已无对应活跃或未确认后台记录的孤立 claude-cli 残留任务列入兜底收敛，避免误伤其他活进程任务
+            const activeOrUnconfirmedBoardIds = new Set(
+              (cancelResult.tasks || [])
+                .filter(
+                  (rec) =>
+                    rec &&
+                    (rec.status === 'running' ||
+                      rec.status === 'unconfirmed' ||
+                      rec.termination_unconfirmed ||
+                      rec.persistence_error)
+                )
+                .map((rec) => rec.board_task_id)
+                .filter(Boolean)
+            );
+            const orphanTaskIds = candidates
+              .filter((task) => {
+                if (task.state !== 'working') return false;
+                const isClaudeManaged =
+                  task.harness === 'claude-cli' ||
+                  (typeof task.dispatchTool === 'string' && task.dispatchTool.startsWith('claude_'));
+                if (!isClaudeManaged) return false;
+                if (activeOrUnconfirmedBoardIds.has(task.id)) return false;
+                const ownedByOtherLiveProcess =
+                  Number.isInteger(task.ownerPid) &&
+                  task.ownerPid > 0 &&
+                  task.ownerPid !== process.pid &&
+                  isPidAlive(task.ownerPid);
+                return !ownedByOtherLiveProcess;
+              })
+              .map((task) => task.id);
             rawSnapshot = await swarmStore.pauseWorkingTasks({
-              projectKey, boardGeneration: preSnap.boardGeneration,
-              taskIds: candidates.map((task) => task.id), reason,
+              projectKey,
+              boardGeneration: preSnap.boardGeneration,
+              taskIds: candidates.map((task) => task.id),
+              orphanTaskIds,
+              reason,
             });
           }
           const { pausedTaskIds = [], ...updatedBoard } = rawSnapshot;

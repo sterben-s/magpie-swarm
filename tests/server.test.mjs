@@ -4468,3 +4468,101 @@ test('自动压缩窗口 --autocompact：第三方路由模型按窗口注入，
   });
   assert.equal(disabledArgs.includes('--autocompact'), false);
 });
+
+test('暂停自愈回归：真实子进程暂停不误判 unconfirmed，且面板暂停可收敛无主僵尸 claude-cli 任务而不误伤他进程', { timeout: 20_000 }, async (t) => {
+  const { dir, cmd } = await mockCli(t, `
+    import { spawn } from 'node:child_process';
+    // 模拟工具子进程提前退出后再收到暂停（Windows taskkill 常见竞态）
+    const shortChild = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    shortChild.unref();
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'win-pause-session' }));
+    setInterval(() => {}, 1000);
+  `);
+  const tasksFile = path.join(dir, 'tasks.json');
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const worker = createClaudeWorker({
+    tasksFile,
+    sessionsFile: path.join(dir, 'sessions.json'),
+    getEnv: () => ({ ...process.env, CLAUDE_BIN: cmd }),
+  });
+  const handler = createMcpHandler({ swarmStore: store, claudeWorker: worker, coordinatorMonitor: null });
+
+  // 场景 1：真实子进程启动后立刻暂停，应确认退出并收敛为 paused + idle
+  const started = await callTool(handler, 'claude_run', {
+    cwd: dir,
+    prompt: '真实暂停验证',
+    role_name: '核心开发',
+    async: true,
+  });
+  await until(async () => {
+    const [rec] = await readManagedTasks(tasksFile);
+    assert.equal(rec?.session_id, 'win-pause-session');
+  }, 5000);
+  const paused = await callTool(handler, 'magpie_swarm_state', {
+    cwd: dir,
+    action: 'cancel_task',
+    task_id: started.structuredContent.board_task_id,
+  });
+  assert.equal(paused.structuredContent.cancelResult.unconfirmedCount, 0);
+  assert.equal(paused.structuredContent.cancelResult.cancelledCount, 1);
+  assert.equal(
+    paused.structuredContent.tasks.find((item) => item.id === started.structuredContent.board_task_id)?.state,
+    'paused'
+  );
+  assert.equal(
+    paused.structuredContent.members.find((m) => m.name === '核心开发')?.status,
+    'idle'
+  );
+
+  // 场景 2：看板残留无主僵尸 claude-cli 任务（同进程无对应后台记录），点暂停应安全收敛，且不误伤其他活进程任务
+  const orphanCtx = await store.startDispatch({
+    toolName: 'claude_resume',
+    harness: 'claude-cli',
+    model: 'codex/gpt-6.2-sol',
+    roleName: '核心开发',
+    title: '历史无主僵尸任务',
+    cwd: dir,
+  });
+  const foreignHost = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  const foreignExited = once(foreignHost, 'close');
+  t.after(() => {
+    foreignHost.stdin.end();
+    return foreignExited;
+  });
+  const foreignCtx = await store.startDispatch({
+    toolName: 'claude_run',
+    harness: 'claude-cli',
+    model: 'codex/gpt-6.2-sol',
+    roleName: '远端活进程成员',
+    title: '另一活进程正在跑的任务',
+    cwd: dir,
+  });
+  // 将 foreignCtx 的 ownerPid 改写为另一活进程 PID，模拟跨进程活跃任务
+  const rawBoard = JSON.parse(await fs.readFile(path.join(dir, 'board.json'), 'utf8'));
+  for (const bucket of Object.values(rawBoard.projects || {})) {
+    const fTask = (bucket.tasks || []).find((item) => item.id === foreignCtx.taskId);
+    if (fTask) fTask.ownerPid = foreignHost.pid;
+  }
+  await writeJsonAtomically(path.join(dir, 'board.json'), rawBoard);
+
+  const cleared = await callTool(handler, 'magpie_swarm_state', {
+    cwd: dir,
+    action: 'cancel_task',
+    all: true,
+  });
+  assert.equal(cleared.structuredContent.cancelResult.boardPausedCount, 1);
+  assert.equal(
+    cleared.structuredContent.tasks.find((item) => item.id === orphanCtx.taskId)?.state,
+    'paused'
+  );
+  assert.equal(
+    cleared.structuredContent.members.find((m) => m.name === '核心开发')?.status,
+    'idle'
+  );
+  assert.equal(
+    cleared.structuredContent.tasks.find((item) => item.id === foreignCtx.taskId)?.state,
+    'working'
+  );
+});

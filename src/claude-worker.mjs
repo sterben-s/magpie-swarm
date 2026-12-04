@@ -1230,11 +1230,17 @@ async function killProcessTree(child) {
     const confirmed = await new Promise((resolve) => {
       execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
         windowsHide: true,
-        timeout: 2500,
+        timeout: 3500,
       }, (err) => resolve(!err));
     });
-    // Keep the leader available for another tree termination attempt.
-    return confirmed;
+    if (confirmed) return true;
+    // Windows 下主进程或其部分子进程已先退出时，taskkill 可能返回非零退出码（如 128）；
+    // 二次轮询核实主 PID 已彻底退出时应视为确认完成，避免误判为 unconfirmed 永久卡死。
+    const deadline = Date.now() + 300;
+    while (isPidAlive(child.pid) && Date.now() < deadline) {
+      await delay(40);
+    }
+    return !isPidAlive(child.pid);
   }
 
   const group = -child.pid;
@@ -1600,9 +1606,13 @@ function executeClaudeProcess({
     };
 
     const stopOwnedTree = () => {
-      // Windows taskkill needs the original leader. On POSIX, a process group
-      // can outlive its leader, but never signal a reused leader PID.
-      if (childExited && (process.platform === 'win32' || isPidAlive(child.pid))) return false;
+      // Windows 上若主进程已退出且主 PID 已不存在，说明已结束，直接返回 true 避免重试暂停死锁。
+      // POSIX 上进程组可能晚于主进程退出，但在 PID 被复用（isPidAlive）时不能误杀新进程组。
+      if (process.platform === 'win32') {
+        if (childExited && !isPidAlive(child.pid)) return true;
+        return killProcessTree(child).catch(() => false);
+      }
+      if (childExited && isPidAlive(child.pid)) return false;
       return killProcessTree(child).catch(() => false);
     };
     const terminate = () => {

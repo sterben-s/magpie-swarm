@@ -1298,11 +1298,24 @@ export function createSwarmStore(options = {}) {
 
   /**
    * 兜底将指定项目分仓内匹配成员/全部残留 working 任务收敛为 paused + idle（配合前端/总控一键暂停）。
+   * 说明：默认仅直接收敛非托管的手工任务；对已确认无活跃/未确认后台进程对应的托管僵尸任务，须经 orphanTaskIds 显式授权才收敛。
    */
-  async function pauseWorkingTasks({ cwd, projectKey, memberId, roleName, taskId, taskIds, boardGeneration, all = false, reason } = {}) {
+  async function pauseWorkingTasks({
+    cwd,
+    projectKey,
+    memberId,
+    roleName,
+    taskId,
+    taskIds,
+    orphanTaskIds,
+    boardGeneration,
+    all = false,
+    reason,
+  } = {}) {
     const cleanMemberId = memberId?.trim();
     const cleanRole = roleName?.trim();
     const wantedIds = taskIds ? new Set(taskIds) : null;
+    const allowedOrphanIds = orphanTaskIds ? new Set(orphanTaskIds) : null;
     const pausedTaskIds = [];
     const nowIso = new Date().toISOString();
     let resolvedKey;
@@ -1319,14 +1332,17 @@ export function createSwarmStore(options = {}) {
         if (task.state !== 'working' || (wantedIds && !wantedIds.has(task.id))) continue;
         if (taskId && task.id !== taskId) continue;
         if (!wantedIds && !taskId && !all && !memberIds.has(task.memberId)) continue;
-        // Live managed dispatches can only transition via their execution callback.
+        // 托管任务通常由执行回调收敛；仅当调用方确认其已无对应活跃/未确认后台进程并列入 orphanTaskIds 时，才允许兜底收敛。
         const managed = task.dispatchTool || ['claude-cli', 'magpie-api'].includes(task.harness);
-        if (managed) continue;
+        if (managed && !allowedOrphanIds?.has(task.id)) continue;
         task.state = 'paused';
         if (!task.cwd && bucket.cwd) task.cwd = bucket.cwd;
         delete task.ownerPid;
         task.finishedAt = nowIso;
-        task.summary = truncateText(reason || '手工任务记录已标为暂停', 220);
+        task.summary = truncateText(
+          reason || (managed ? '残留任务已标为暂停（后台无活跃进程）' : '手工任务记录已标为暂停'),
+          220
+        );
         pausedTaskIds.push(task.id);
         affectedMembers.add(task.memberId);
       }
