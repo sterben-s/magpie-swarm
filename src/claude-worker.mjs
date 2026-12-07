@@ -752,8 +752,19 @@ export function extractStreamProgressEvent(rawLine, secrets = [], onRow) {
     };
   }
 
-  if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
+  if (obj.type === 'system' && obj.subtype === 'status' && obj.status === 'compacting') {
     const notice = '会话上下文较长，正在自动压缩整理…';
+    return {
+      sessionId,
+      todoOps: [],
+      activity: notice,
+      statusNotice: notice,
+      isGeneric: false,
+    };
+  }
+
+  if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
+    const notice = '会话上下文已完成自动压缩整理，继续执行…';
     return {
       sessionId,
       todoOps: [],
@@ -1214,6 +1225,9 @@ export function formatStructuredCheckpoint(checkpoint, { canResume = true } = {}
   }
   if (checkpoint.lastAssistantText) {
     lines.push(`- 最后回复摘录: ${checkpoint.lastAssistantText}`);
+  }
+  if (checkpoint.stderrTail) {
+    lines.push(`- stderr 末尾: ${checkpoint.stderrTail}`);
   }
   if (lines.length === 0) {
     return '';
@@ -2050,7 +2064,17 @@ export function createClaudeWorker(options = {}) {
         });
 
     const elapsedMs = Date.now() - startedAtMs;
-    const checkpoint = proc.checkpoint || null;
+    const rawStderr = typeof proc.stderr === 'string'
+      ? sanitizeSecrets(proc.stderr, prepared.secrets).replace(/\s+/g, ' ').trim()
+      : '';
+    const stderrTail = rawStderr
+      ? rawStderr.length > 300
+        ? `...${rawStderr.slice(-297)}`
+        : rawStderr
+      : '';
+    const checkpoint = proc.cancelled && stderrTail
+      ? { ...(proc.checkpoint || {}), stderrTail }
+      : proc.checkpoint || null;
 
     if (proc.cancelled && proc.terminationConfirmed !== true) {
       const error = new Error('已请求暂停，暂未确认进程树退出。');

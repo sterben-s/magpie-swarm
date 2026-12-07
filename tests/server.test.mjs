@@ -4375,6 +4375,14 @@ test('成员只读会话流：采集模型中途人话、合并工具胶囊并�
   assert.match(retryEvent.activity, /4\/10/);
   assert.equal(retryEvent.statusNotice, retryEvent.activity);
 
+  const compactStartEvent = extractStreamProgressEvent(
+    JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }),
+    []
+  );
+  assert.equal(compactStartEvent.isGeneric, false);
+  assert.match(compactStartEvent.activity, /正在自动压缩整理/);
+  assert.equal(compactStartEvent.statusNotice, compactStartEvent.activity);
+
   const compactEvent = extractStreamProgressEvent(
     JSON.stringify({ type: 'system', subtype: 'compact_boundary' }),
     []
@@ -4601,4 +4609,37 @@ test('成员单任务时长限制：默认与上限均为 60 分钟（3600000 ms
   });
   assert.equal(overResp.isError, true);
   assert.match(overResp.content[0].text, /3600000/);
+});
+
+test('暂停断点诊断：手动暂停时保留脱敏后的 stderr 末尾输出便于排查网络/压缩挂起', async (t) => {
+  const dir = await testDirectory(t);
+  const secret = 'sk-pause-stderr-secret-12345';
+  const tasksFile = path.join(dir, 'tasks.json');
+  const worker = createClaudeWorker({
+    tasksFile,
+    sessionsFile: path.join(dir, 'sessions.json'),
+    getEnv: () => ({ ...process.env, MAGPIE_API_KEY: secret }),
+    runProcess: ({ registerCancel }) =>
+      new Promise((resolve) => {
+        registerCancel(() =>
+          resolve({
+            cancelled: true,
+            terminationConfirmed: true,
+            stderr: `Upstream stream stalled using ${secret} while compacting`,
+            checkpoint: { sessionId: 'pause-diag-session', activity: '会话上下文较长，正在自动压缩整理…' },
+          })
+        );
+      }),
+  });
+
+  const started = await worker.startTask({ cwd: dir, prompt: 'diag', waitMs: 0 });
+  const cancelled = await worker.cancelTasks({ taskId: started.taskId, reason: '测试暂停采集 stderr' });
+  assert.equal(cancelled.cancelledCount, 1);
+  assert.match(cancelled.text, /stderr 末尾:.*Upstream stream stalled/);
+  assert.doesNotMatch(cancelled.text, new RegExp(secret));
+
+  const [saved] = await readManagedTasks(tasksFile);
+  assert.equal(saved.status, 'paused');
+  assert.match(saved.checkpoint?.stderrTail || '', /Upstream stream stalled/);
+  assert.doesNotMatch(saved.checkpoint?.stderrTail || '', new RegExp(secret));
 });
