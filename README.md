@@ -20,7 +20,7 @@
 - **零运行时依赖 MCP Server**：纯 Node.js ESM（`>= 18`），根目录无需 `npm install` 即可直接作为 stdio MCP 运行。
 - **跨 Harness 多模型协同**：
   - 支持直连 Magpie HTTP 网关（`magpie_ask` / `magpie_review_files`，10 分钟长超时 + 推理模型小 `max_tokens` 自动保护）；
-  - 支持无头调用 Claude Code CLI（`claude_run` / `claude_resume`，单次最高 30 分钟、Windows 自动探测 `claude.exe`、`effort` 推理档位透传、托管会话持久化）。
+  - 支持无头调用 Claude Code CLI（`claude_run` / `claude_resume`，单次最高 60 分钟、Windows 自动探测 `claude.exe`、`effort` 推理档位透传、托管会话持久化）。
 - **像素小狗可视化调度面板（MCP App）**：
   - 单文件完全自包含 HTML（`dist/swarm-app.html`，零外链，满足 `default-src 'none'` CSP）；
   - **概览**：总目标、实时任务进度环、可整体收起/展开的工作线程卡片与团队快览；

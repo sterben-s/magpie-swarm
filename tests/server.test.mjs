@@ -23,7 +23,9 @@ import {
   buildClaudeCliArgs,
   createClaudeWorker,
   createTodoProgressTracker,
+  DEFAULT_CLAUDE_TIMEOUT_MS,
   DEFAULT_WAIT_TASKS_SCRIPT,
+  MAX_CLAUDE_TIMEOUT_MS,
   extractAssistantSayText,
   extractStepPlanFromText,
   extractStreamProgressEvent,
@@ -4565,4 +4567,38 @@ test('暂停自愈回归：真实子进程暂停不误判 unconfirmed，且面�
     cleared.structuredContent.tasks.find((item) => item.id === foreignCtx.taskId)?.state,
     'working'
   );
+});
+
+test('成员单任务时长限制：默认与上限均为 60 分钟（3600000 ms），支持 60 分钟并拒绝超限值', async (t) => {
+  assert.equal(DEFAULT_CLAUDE_TIMEOUT_MS, 3600000);
+  assert.equal(MAX_CLAUDE_TIMEOUT_MS, 3600000);
+
+  const dir = await testDirectory(t);
+  let capturedTimeoutMs;
+  const worker = createClaudeWorker({
+    tasksFile: path.join(dir, 'tasks.json'),
+    sessionsFile: path.join(dir, 'sessions.json'),
+    runProcess: async ({ timeoutMs }) => {
+      capturedTimeoutMs = timeoutMs;
+      return { code: 0, stdout: '{"result":"ok"}' };
+    },
+  });
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const handler = createMcpHandler({ swarmStore: store, claudeWorker: worker, coordinatorMonitor: null });
+
+  const okResp = await callTool(handler, 'claude_run', {
+    cwd: dir,
+    prompt: '验证一小时上限',
+    timeout_ms: 3600000,
+  });
+  assert.equal(okResp.isError, undefined, okResp.content?.[0]?.text);
+  assert.equal(capturedTimeoutMs, 3600000);
+
+  const overResp = await callTool(handler, 'claude_run', {
+    cwd: dir,
+    prompt: '超过一小时上限应报错',
+    timeout_ms: 3600001,
+  });
+  assert.equal(overResp.isError, true);
+  assert.match(overResp.content[0].text, /3600000/);
 });

@@ -9,14 +9,14 @@ export { isPidAlive };
 const scriptPath = fileURLToPath(import.meta.url);
 const DEFAULT_STORE_PATH = fileURLToPath(new URL('../.claude-tasks.json', import.meta.url));
 const DEFAULT_INTERVAL_MS = 2000;
-const DEFAULT_TIMEOUT_MS = 1860000;
+const DEFAULT_TIMEOUT_MS = 3660000;
 const DEFAULT_MISSING_GRACE_MS = 10000;
 const USAGE = `用法：node scripts/wait-tasks.mjs <task_id1> [task_id2 ...] [选项]
   --any                  任一任务结束即唤醒（默认）
   --all                  等全部任务进入终态
   --store <path>         任务记录文件（默认 .claude-tasks.json）
   --interval <ms>        轮询间隔（默认 2000，最小 100）
-  --timeout <ms>         总等待上限（默认 1860000）
+  --timeout <ms>         总等待上限（默认 3660000）
   --missing-grace <ms>   记录缺失宽限（默认 10000）
   --help                 显示用法`;
 

@@ -43,7 +43,7 @@ description: 启用或关闭 Magpie 跨 Harness 多模型协同模式。仅在�
 - 每次调用 `claude_run`、`claude_resume`、`magpie_ask`、`magpie_review_files` 时，务必传入清晰的中文 `role_name`（如 `核心研发`、`前端开发`、`只读验收`、`文档侦察`，不带供应商前缀）与匹配的 `thread_id`。
 
 ### 事件驱动零 Token 真休眠 + 谁先完谁唤醒（禁止循环干等）
-- **单次上限 30 分钟**：`claude_run` / `claude_resume` 默认超时与上限为 `1800000 ms`（30 分钟），无需随意压低。
+- **单次上限 60 分钟**：`claude_run` / `claude_resume` 默认超时与上限为 `3600000 ms`（60 分钟），无需随意压低。
 - **零 Token 真休眠流程**：
   - 单路轻任务（预计 2 分钟内完）可直接用默认 `wait_ms: 150000` 同步拿结果；
   - **多路并行或预计超过 2 分钟的中长任务，一律传 `async: true` 瞬间拿 `task_id`**（超期自动转后台时也会返回 `task_id` 与可直接复制的哨兵命令）；

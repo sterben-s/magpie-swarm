@@ -191,7 +191,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         },
         timeout_ms: {
           type: 'integer',
-          description: '可选执行超时时间（毫秒），默认与上限均为 1800000（30 分钟）。',
+          description: '可选执行超时时间（毫秒），默认与上限均为 3600000（60 分钟）。',
         },
         wait_ms: {
           type: 'integer',
@@ -251,7 +251,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         },
         timeout_ms: {
           type: 'integer',
-          description: '可选执行超时时间（毫秒），默认与上限均为 1800000（30 分钟）。',
+          description: '可选执行超时时间（毫秒），默认与上限均为 3600000（60 分钟）。',
         },
         wait_ms: {
           type: 'integer',

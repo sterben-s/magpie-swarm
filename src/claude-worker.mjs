@@ -30,9 +30,9 @@ export const DEFAULT_SESSIONS_FILE = path.resolve(__dirname, '../.sessions.json'
 export const DEFAULT_TASKS_FILE = path.resolve(__dirname, '../.claude-tasks.json');
 /** 零 Token 后台哨兵等待脚本路径（供宿主 run_command 后台唤醒主控） */
 export const DEFAULT_WAIT_TASKS_SCRIPT = path.resolve(__dirname, '../scripts/wait-tasks.mjs');
-/** 默认与最大单次执行超时（毫秒）：30 分钟 */
-export const DEFAULT_CLAUDE_TIMEOUT_MS = 1800000;
-export const MAX_CLAUDE_TIMEOUT_MS = 1800000;
+/** 默认与最大单次执行超时（毫秒）：60 分钟（1 小时） */
+export const DEFAULT_CLAUDE_TIMEOUT_MS = 3600000;
+export const MAX_CLAUDE_TIMEOUT_MS = 3600000;
 /** 单次 MCP 调用默认同步等待时长（毫秒）：2.5 分钟，严格低于客户端 3 分钟硬超时 */
 export const DEFAULT_WAIT_MS = 150000;
 /** 单次 MCP 调用允许的最大同步等待时长（毫秒）：2 分 45 秒 */
