@@ -91,6 +91,9 @@ node scripts/install-plugin.mjs --check --base-url http://127.0.0.1:3425 --claud
 2. 在项目会话输入 **`/magpie`**。看到右侧 **「汪汪队办公室」** 即表示激活与打开面板成功；
 3. 输入 **`/magpie off`** 可随时关闭当前项目协同模式。
 
+> **没有 Magpie 网关，或想接入原生 Codex CLI / 官方 Claude / 国产模型 API / 其他 MCP 客户端？**  
+> 请参阅 [无 Magpie 与多渠道适配手册](./docs/ADAPTATION_GUIDE.md)（零代码改动覆盖多种接入方案）。
+
 ---
 
 ## 日常工作流
@@ -110,6 +113,8 @@ magpie-swarm/
 ├── package.json                 # 项目配置与脚本（服务端零运行时依赖）
 ├── LICENSE                      # MIT License (sterben)
 ├── README.md                    # 本文档
+├── docs/
+│   └── ADAPTATION_GUIDE.md      # 无 Magpie / 原生 Codex CLI / 多渠道适配手册
 ├── src/
 │   ├── server.mjs               # MCP over stdio（JSON-RPC 2.0）、Resource 与 10 个工具
 │   ├── claude-worker.mjs        # 无头 Claude CLI 调度、流式步骤/断点采集、暂停与托管存储
