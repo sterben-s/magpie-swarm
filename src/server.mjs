@@ -183,7 +183,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         permission_mode: {
           type: 'string',
           description:
-            '可选权限模式（default 不传该标志；支持 acceptEdits、auto、bypassPermissions、manual、dontAsk、plan）。',
+            '可选权限模式。常规任务请省略不传（自动沿用服务端默认权限模式）；无头模式下切勿传 acceptEdits（会拦截 PowerShell/Bash 命令导致反复撞权限墙）。仅需显式收紧时再传入（支持 default、acceptEdits、auto、bypassPermissions、manual、dontAsk、plan）。',
         },
         append_system_prompt: {
           type: 'string',
@@ -247,7 +247,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         permission_mode: {
           type: 'string',
           description:
-            '可选权限模式（default 不传该标志；支持 acceptEdits、auto、bypassPermissions、manual、dontAsk、plan）。',
+            '可选权限模式。常规任务请省略不传（自动沿用服务端默认权限模式）；无头模式下切勿传 acceptEdits（会拦截 PowerShell/Bash 命令导致反复撞权限墙）。仅需显式收紧时再传入（支持 default、acceptEdits、auto、bypassPermissions、manual、dontAsk、plan）。',
         },
         timeout_ms: {
           type: 'integer',
