@@ -38,8 +38,12 @@ description: 启用或关闭 Magpie 跨 Harness 多模型协同模式。仅在�
 - **新增成员必须先报批**：拟新增任何成员前，先向用户说清：① 成员角色名；② 职责边界；③ 拟用模型与推理档位；④ 为何不复用现有成员；获用户同意后再派工。
 - **单一写入者原则**：同一批文件同时只能有唯一写入者，避免并发写冲突。
 
-### 职能命名与按需建工位
+### 职能命名、按需建工位与看板精简拆轮
 - 调用 `magpie_swarm_plan` 时，只创建本轮立即要开工的 `threads`（避免预开空工位）。
+- **看板更新与派工拆轮 + 增量传参（防长会话流式 400）**：
+  - 项目已激活后，`magpie_swarm_plan` 原生支持增量更新——后续只传 `cwd` 与实际变动的 `threads` / `goal` / `task`，**切勿每轮重复传** `active`、`mode`、`leader_name`、`conversation_id`、`activation_note`；
+  - **禁止把 `magpie_swarm_plan` 与 `claude_run` / `claude_resume` 放在同一轮并行调用**，先独立更新看板，下一轮再派工；
+  - 大阶段收尾时优先通过 `/project-handoff` 落盘 `CURRENT.md` 后换新会话，避免总控单会话堆到上千步反复压缩。
 - 每次调用 `claude_run`、`claude_resume`、`magpie_ask`、`magpie_review_files` 时，务必传入清晰的中文 `role_name`（如 `核心研发`、`前端开发`、`只读验收`、`文档侦察`，不带供应商前缀）与匹配的 `thread_id`。
 
 ### 事件驱动零 Token 真休眠 + 谁先完谁唤醒（禁止循环干等）

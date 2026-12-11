@@ -373,7 +373,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'magpie_swarm_plan',
     description:
-      '由总控协调者更新 Swarm 调度看板的总目标（goal）、工作线程分组（threads）、手动登记/更新任务卡（task），以及管理项目级 Magpie 协同激活态（cwd/active/mode/roles）。',
+      '由总控协调者更新 Swarm 调度看板的总目标（goal）、工作线程分组（threads）、手动登记/更新任务卡（task），以及管理项目级 Magpie 协同激活态（cwd/active/mode/roles）。【调用纪律】1) 项目已激活后支持增量更新，后续只传 cwd 与实际变动的字段（如 threads/goal/task），切勿每轮重复传 active、mode、leader_name、conversation_id、activation_note；2) 禁止与 claude_run / claude_resume 在同一轮并行调用（先更新看板，下一轮再派工），避免长会话压缩后触发远端模型流式 400 截断。',
     inputSchema: {
       type: 'object',
       properties: {
