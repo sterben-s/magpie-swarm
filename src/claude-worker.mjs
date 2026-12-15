@@ -1974,6 +1974,46 @@ export function createClaudeWorker(options = {}) {
   }
 
   /**
+   * 按 session_id 反查该会话此前实际使用的非默认模型名（优先 .sessions.json，兜底 .claude-tasks.json）。
+   * 仅用于 claude_resume 省略 model 时自动继承原模型，避免回落到 Claude CLI 默认模型导致网关报错。
+   */
+  async function resolveSessionModel(sessionId) {
+    const cleanId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!cleanId) return undefined;
+    try {
+      const sessions = await readManagedSessions(sessionsFile);
+      const matchedSession = sessions.find(
+        (item) =>
+          item.session_id === cleanId &&
+          typeof item.model === 'string' &&
+          item.model.trim() &&
+          item.model.trim() !== 'default'
+      );
+      if (matchedSession) {
+        return matchedSession.model.trim();
+      }
+    } catch {
+      // 索引文件异常时降级尝试任务记录，不阻断续跑主流程
+    }
+    try {
+      const tasks = await readManagedTasks(tasksFile);
+      const matchedTask = tasks.find(
+        (item) =>
+          item.session_id === cleanId &&
+          typeof item.model === 'string' &&
+          item.model.trim() &&
+          item.model.trim() !== 'default'
+      );
+      if (matchedTask) {
+        return matchedTask.model.trim();
+      }
+    } catch {
+      // 忽略兜底读取失败
+    }
+    return undefined;
+  }
+
+  /**
    * 同步校验参数并准备 Claude CLI 执行上下文（避免异步转后台后才暴露参数错误）。
    */
   async function prepareInvocation({
@@ -2006,6 +2046,10 @@ export function createClaudeWorker(options = {}) {
         throw new Error(`无法续跑：同一会话的旧任务 ${pending.task_id} 尚未确认子进程退出。请先核对原任务状态，确认退出后再续跑。`);
       }
     }
+    let resolvedModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
+    if (!resolvedModel && resumed && cleanSessionId) {
+      resolvedModel = await resolveSessionModel(cleanSessionId);
+    }
     const effectiveTimeout =
       timeoutMs !== undefined ? timeoutMs : DEFAULT_CLAUDE_TIMEOUT_MS;
 
@@ -2019,7 +2063,7 @@ export function createClaudeWorker(options = {}) {
         : DEFAULT_TODO_GUIDANCE;
     const args = buildClaudeCliArgs({
       sessionId: cleanSessionId || undefined,
-      model,
+      model: resolvedModel,
       effort: normalizedEffort,
       allowedTools,
       permissionMode,
@@ -2038,8 +2082,8 @@ export function createClaudeWorker(options = {}) {
       env,
       secrets,
       args,
-      modelLabel: model && model.trim() ? model.trim() : 'default',
-      rawModel: model && model.trim() ? model.trim() : undefined,
+      modelLabel: resolvedModel || 'default',
+      rawModel: resolvedModel,
       resumed: Boolean(resumed),
     };
   }
@@ -2781,6 +2825,7 @@ export function createClaudeWorker(options = {}) {
     cancelTasks,
     shutdown,
     listSessions,
+    resolveSessionModel,
     sessionsFile,
     tasksFile,
   };

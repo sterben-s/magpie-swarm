@@ -4643,3 +4643,113 @@ test('暂停断点诊断：手动暂停时保留脱敏后的 stderr 末尾输出
   assert.match(saved.checkpoint?.stderrTail || '', /Upstream stream stalled/);
   assert.doesNotMatch(saved.checkpoint?.stderrTail || '', new RegExp(secret));
 });
+
+test('claude_resume 省略 model 时自动沿用原会话模型（支持 .sessions.json 优先、.claude-tasks.json 兜底与显式覆盖）', async (t) => {
+  const dir = await testDirectory(t);
+  const sessionsFile = path.join(dir, 'sessions.json');
+  const tasksFile = path.join(dir, 'tasks.json');
+  const capturedCalls = [];
+  const worker = createClaudeWorker({
+    sessionsFile,
+    tasksFile,
+    runProcess: async ({ args }) => {
+      capturedCalls.push([...args]);
+      const resumeIdx = args.indexOf('--resume');
+      const sid = resumeIdx >= 0 ? args[resumeIdx + 1] : 'sess-inherit-1';
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          type: 'result',
+          session_id: sid,
+          result: `OK:${sid}`,
+        }),
+      };
+    },
+  });
+  const store = createSwarmStore({ stateFile: path.join(dir, 'board.json') });
+  const handler = createMcpHandler({
+    swarmStore: store,
+    claudeWorker: worker,
+    coordinatorMonitor: null,
+  });
+
+  // 1. 首轮 claude_run 指定 codex/gpt-6.3-astra
+  const runResp = await callTool(handler, 'claude_run', {
+    cwd: dir,
+    prompt: '首轮标审',
+    model: 'codex/gpt-6.3-astra',
+    role_name: '独立标审-Astra',
+  });
+  assert.equal(runResp.isError, undefined, runResp.content?.[0]?.text);
+  assert.equal(capturedCalls[0][capturedCalls[0].indexOf('--model') + 1], 'codex/gpt-6.3-astra');
+
+  // 2. 次轮 claude_resume 省略 model：自动继承 codex/gpt-6.3-astra 及 --autocompact 272000，看板不退回 default
+  const resumeInheritResp = await callTool(handler, 'claude_resume', {
+    cwd: dir,
+    session_id: 'sess-inherit-1',
+    prompt: '二轮复审',
+    role_name: '独立标审-Astra',
+  });
+  assert.equal(resumeInheritResp.isError, undefined, resumeInheritResp.content?.[0]?.text);
+  assert.equal(
+    capturedCalls[1][capturedCalls[1].indexOf('--model') + 1],
+    'codex/gpt-6.3-astra'
+  );
+  assert.equal(
+    capturedCalls[1][capturedCalls[1].indexOf('--autocompact') + 1],
+    '272000'
+  );
+  assert.match(resumeInheritResp.content[0].text, /模型: codex\/gpt-6\.3-astra/);
+  const snapshotAfterInherit = await store.getSnapshot({ cwd: dir });
+  assert.equal(
+    snapshotAfterInherit.members.find((m) => m.name === '独立标审-Astra')?.model,
+    'codex/gpt-6.3-astra'
+  );
+
+  // 3. 仅在 tasks.json 有记录（sessions.json 尚无该 session）时也能兜底继承原模型
+  await writeJsonAtomically(tasksFile, {
+    version: 1,
+    tasks: [
+      {
+        task_id: 'ctask_task_only_1',
+        status: 'paused',
+        session_id: 'sess-task-only',
+        cwd: dir,
+        model: 'codex/gpt-6.2-sol',
+      },
+    ],
+  });
+  const resumeTaskFallbackResp = await callTool(handler, 'claude_resume', {
+    cwd: dir,
+    session_id: 'sess-task-only',
+    prompt: '从暂停任务兜底续跑',
+    role_name: '独立标审-Sol',
+  });
+  assert.equal(resumeTaskFallbackResp.isError, undefined, resumeTaskFallbackResp.content?.[0]?.text);
+  assert.equal(
+    capturedCalls[2][capturedCalls[2].indexOf('--model') + 1],
+    'codex/gpt-6.2-sol'
+  );
+  assert.equal(
+    capturedCalls[2][capturedCalls[2].indexOf('--autocompact') + 1],
+    '272000'
+  );
+
+  // 4. 显式传入新 model 时允许覆盖切换
+  const resumeSwitchResp = await callTool(handler, 'claude_resume', {
+    cwd: dir,
+    session_id: 'sess-inherit-1',
+    prompt: '三轮切模型复审',
+    model: 'workbuddy/deepseek-v4.1-flash',
+    role_name: '独立标审-Astra',
+  });
+  assert.equal(resumeSwitchResp.isError, undefined, resumeSwitchResp.content?.[0]?.text);
+  assert.equal(
+    capturedCalls[3][capturedCalls[3].indexOf('--model') + 1],
+    'workbuddy/deepseek-v4.1-flash'
+  );
+  assert.equal(
+    capturedCalls[3][capturedCalls[3].indexOf('--autocompact') + 1],
+    '380000'
+  );
+});

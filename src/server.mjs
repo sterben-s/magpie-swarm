@@ -237,7 +237,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         },
         model: {
           type: 'string',
-          description: '可选切换的模型名。',
+          description: '可选切换的模型名；省略时自动沿用该 session_id 原先使用的模型。',
         },
         allowed_tools: {
           type: 'array',
@@ -1273,10 +1273,16 @@ export function createMcpHandler(options = {}) {
         });
         const waitMs = args.async === true ? 0 : parsedWaitMs !== undefined ? parsedWaitMs : DEFAULT_WAIT_MS;
 
+        let effectiveModel =
+          typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+        if (!effectiveModel && typeof claudeWorker.resolveSessionModel === 'function') {
+          effectiveModel = await claudeWorker.resolveSessionModel(args.session_id);
+        }
+
         const dispatchParams = {
           toolName: 'claude_resume',
           harness: 'claude-cli',
-          model: args.model || 'default',
+          model: effectiveModel || 'default',
           roleName: args.role_name,
           threadId: args.thread_id,
           title: `Claude 续跑: ${redact(args.prompt).slice(0, 48)}`,
@@ -1289,7 +1295,7 @@ export function createMcpHandler(options = {}) {
           return {
             sessionId: (typeof res === 'object' && res.sessionId) || args.session_id,
             cwd: typeof res === 'object' ? res.cwd : args.cwd,
-            model: typeof res === 'object' ? res.model : args.model,
+            model: typeof res === 'object' ? res.model : effectiveModel,
             summary: (typeof res === 'object' && res.summary) || redact(outputText),
             detail: outputText,
           };
@@ -1303,7 +1309,7 @@ export function createMcpHandler(options = {}) {
               sessionId: args.session_id,
               prompt: args.prompt,
               cwd: args.cwd,
-              model: args.model,
+              model: effectiveModel,
               effort,
               allowedTools: args.allowed_tools,
               permissionMode: args.permission_mode,
@@ -1327,7 +1333,7 @@ export function createMcpHandler(options = {}) {
               sessionId: args.session_id,
               prompt: args.prompt,
               cwd: args.cwd,
-              model: args.model,
+              model: effectiveModel,
               effort,
               allowedTools: args.allowed_tools,
               permissionMode: args.permission_mode,
